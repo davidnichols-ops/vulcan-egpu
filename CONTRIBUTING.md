@@ -21,11 +21,11 @@ Pull requests, hardware test reports, kernel optimizations, and backend integrat
 ## High-Impact Community Roadmap
 
 ### Performance Optimization Passes (RX 470 / Polaris 10)
-1. **Push Decode Closer to GDDR5 Bandwidth Ceiling (`168.9 GB/s`)**:
-   - Currently `vulcan-mistral` sustains ~66 GB/s effective weight read bandwidth (`11–12 tok/s` on 7B/8B `Q4_K_M`, `33.3 tok/s` on Qwen3-4B).
-   - High-leverage wins: multi-wavefront column splitting (split-K) or 4-row-reuse GEMV with `flat_load_dwordx4` prefetching, plus FP16 KV-cache storage (halves KV VRAM from 1 GiB to 512 MiB and doubles attention memory bandwidth at long context).
-2. **Prefill GEMM Tile Scaling (`8×` → `16×` or `32×` Tokens)**:
-   - `SH_GEMM8_Q4KM` currently achieves `1.156 TFLOP/s` (`68–74 tok/s` prefill) using `16 KiB` LDS bank-conflict-free tiles. Extending to `M=16` or `M=32` with register blocking (`4×4` accumulator micro-tile) can push toward 2.5–3.5 TFLOP/s on Polaris 10's 32 CUs.
+1. **Native Q6_K Kernel + Split-K FlashDecoding**:
+   - Decode already sustains **115–119 GB/s** end-to-end (**146.8 GB/s** peak on `Q8_0` `wcls`), reaching **22.1 tok/s** on Llama-3.1-8B and **23.3 tok/s** on Mistral-7B.
+   - Next big wins: a native `Q6_K` GEMV kernel (saves ~25% weight bytes on `output.weight` and `wdown` vs repacking `Q6_K → Q8_0`, pushing 8B decode toward **25–26 tok/s**!) and multi-split FlashDecoding across KV positions (4× more wavefronts per CU at 4K–8K context!).
+2. **Prefill GEMM Tile Scaling (`M=8` → `M=16` or `M=32`)**:
+   - The 2-row LDS-hoisted `SH_GEMM8` kernel achieves **1.63 TFLOP/s** (**100+ tok/s** prefill). Scaling to `M=16` or `M=32` with `4×4` register blocking can push toward 2.5–3.5 TFLOP/s on Polaris 10's 32 CUs.
 3. **LLVM / Clang GCN3 Kernel Compilation Pipeline**:
    - Replace/supplement hand-assembled hex encodings with `clang --target=amdgcn-amd-amdhsa -mcpu=gfx803` ELF `.text` extraction so contributors can write new kernels in HIP/OpenCL/C and load raw `.text` directly via `vulcan_upload_shader()`.
 

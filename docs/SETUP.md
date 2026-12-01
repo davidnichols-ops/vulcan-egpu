@@ -127,10 +127,10 @@ Expected healthy output:
 Download any supported GGUF model into `amd-bridge/models/` and launch **Vulcan Studio**:
 
 ```bash
-# Example 1: Llama-3.1-8B-Instruct Q4_K_M (~4.9 GB, 68 tok/s prefill, ~11 tok/s decode)
+# Example 1: Llama-3.1-8B-Instruct Q4_K_M (~4.9 GB, 100 tok/s prefill, 22 tok/s decode, 8K FP16 KV)
 python3 amd-bridge/tools/vulcan-chat.py --engine llama31 --model /path/to/your-llama31-8b.Q4_K_M.gguf --open
 
-# Example 2: Mistral-7B-Instruct-v0.2 Q4_K_M (~4.4 GB, 74 tok/s prefill, ~11.6 tok/s decode)
+# Example 2: Mistral-7B-Instruct-v0.2 Q4_K_M (~4.4 GB, 100 tok/s prefill, 23 tok/s decode, 8K FP16 KV)
 python3 amd-bridge/tools/vulcan-chat.py --engine mistral7b --model /path/to/your-mistral-7b.Q4_K_M.gguf --open
 
 # Example 3: Qwen3-4B Q4_0 (~2.4 GB, ~33.3 tok/s decode)

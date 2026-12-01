@@ -116,20 +116,21 @@ enum {
 #define SHADER_SLOT_STRIDE    0x2000u              // 8 KiB per shader (2,048 dwords)
 
 // High VRAM layout inside 8 GiB GDDR5 (outside 256 MiB BAR0 window):
-//   0x10000000 (256 MiB):  Batch-8 activations (2 MiB) + RoPE (2 MiB) + 8x att (4 MiB) = 8 MiB / 16 MiB
-//   0x11000000 (272 MiB):  K cache: 32 * 4096 * 1024 * 4B = 512 MiB
-//   0x31000000 (784 MiB):  V cache: 32 * 4096 * 1024 * 4B = 512 MiB
-//   0x52000000 (1312 MiB): Weights (~4.68 GiB -> ends at ~5.96 GiB of 8.0 GiB!)
+//   0x10000000 (256 MiB):  Batch-8 activations (2 MiB) + RoPE 8K (4 MiB) = 6 MiB / 16 MiB (0B v_att!)
+//   0x11000000 (272 MiB):  FP16 K cache: 32 * 8192 * 1024 * 2B = 512 MiB
+//   0x31000000 (784 MiB):  FP16 V cache: 32 * 8192 * 1024 * 2B = 512 MiB
+//   0x52000000 (1312 MiB): Weights (~4.68-5.30 GiB -> fits in 8.0 GiB with 8K context!)
 #define MISTRAL_ACT_VRAM_OFF     0x10000000ULL
 #define MISTRAL_KC_VRAM_OFF      0x11000000ULL
 #define MISTRAL_VC_VRAM_OFF      0x31000000ULL
 #define MISTRAL_WEIGHTS_VRAM_OFF 0x52000000ULL
-#define MISTRAL_MAX_CTX          4096
+#define MISTRAL_MAX_CTX          8192
 
 enum {
     SH_GEMV_Q4KM = 0, SH_GEMV_Q8 = 1, SH_EMBED_Q4KM = 2, SH_RMSNORM = 3,
     SH_ADD_RMS = 4, SH_ROPE_LLAMA = 5, SH_SWIGLU = 6, SH_ATTN_GQA4 = 7,
-    SH_GEMM8_Q4KM = 8, SH_GEMM8_Q8 = 9, SH_EMBED_Q8 = 10, SH_COUNT = 11
+    SH_GEMM8_Q4KM = 8, SH_GEMM8_Q8 = 9, SH_EMBED_Q8 = 10, SH_ROPE_KV_F16 = 11,
+    SH_COUNT = 12
 };
 
 static double now_sec(void) {
@@ -271,14 +272,15 @@ static int gpu_open(GpuCtx *g) {
     gpu_wr(g, SH_MEM_APE1_BASE, 1);
     gpu_wr(g, SH_MEM_APE1_LIMIT, 0);
 
-    // Upload all 11 GCN3 compute shaders (8 decode + 2 batched GEMM8 prefill + Q8 embed)
+    // Upload all 12 GCN3 compute shaders
     uint32_t shader[2048];
     typedef int (*ShaderBuilder)(uint32_t *);
     ShaderBuilder builders[SH_COUNT] = {
         build_gemv_q4_km_shader, build_gemv_q8_0_shader, build_embed_q4_km_shader,
         build_rmsnorm_shader, build_add_rmsnorm_shader,
         build_rope_llama128_shader, build_swiglu_shader, build_attn_gqa4_4k_shader,
-        build_gemm8_q4_km_shader, build_gemm8_q8_0_shader, build_embed_q8_0_shader
+        build_gemm8_q4_km_shader, build_gemm8_q8_0_shader, build_embed_q8_0_shader,
+        build_rope_kv_f16_shader
     };
     int total_dw = 0;
     for (int s = 0; s < SH_COUNT; s++) {
@@ -357,8 +359,8 @@ static int gpu_open(GpuCtx *g) {
     double t0 = now_sec();
     while (*fence_ptr != seq) { if (now_sec() - t0 > 5.0) return -1; }
 
-    fprintf(stderr, "VULCAN MISTRAL-7B RX 470 ready: VRAM=0x%llx CP_RB0=HostRAM(256KiB) 10_GCN3_shaders=%d dw temp=%dC\n",
-            (unsigned long long)g->vram_start, total_dw, gpu_read_temp_c(g));
+    fprintf(stderr, "VULCAN MISTRAL-7B RX 470 ready: VRAM=0x%llx CP_RB0=HostRAM(256KiB) %d_GCN3_shaders=%d dw temp=%dC\n",
+            (unsigned long long)g->vram_start, SH_COUNT, total_dw, gpu_read_temp_c(g));
     return 0;
 }
 
@@ -618,6 +620,74 @@ static void dequant_q6_k_block(const uint8_t *blk, float *y) {
     }
 }
 
+typedef struct {
+    const uint8_t *src;
+    uint8_t       *qs_buf;
+    uint32_t      *sc32_buf;
+    uint16_t      *sc16_buf;
+    size_t         k_start, k_end;
+    int            is_q6k;
+} RepackTask;
+
+static void *repack_worker(void *arg) {
+    RepackTask *t = (RepackTask *)arg;
+    if (!t->is_q6k) {
+        for (size_t k = t->k_start; k < t->k_end; k++) {
+            const uint8_t *blk = t->src + k * 144u;
+            uint16_t d16, dm16; memcpy(&d16, blk, 2); memcpy(&dm16, blk + 2, 2);
+            float d = f16_to_f32(d16), dmin = f16_to_f32(dm16);
+            const uint8_t *scales = blk + 4;
+            const uint8_t *q = blk + 16;
+            for (int pair = 0; pair < 4; pair++) {
+                uint8_t sc0, mn0, sc1, mn1;
+                get_scale_min_k4(pair * 2 + 0, scales, &sc0, &mn0);
+                get_scale_min_k4(pair * 2 + 1, scales, &sc1, &mn1);
+                float d0 = d * (float)sc0, m0 = dmin * (float)mn0;
+                float d1 = d * (float)sc1, m1 = dmin * (float)mn1;
+                size_t bi0 = k * 8u + (size_t)(pair * 2 + 0);
+                size_t bi1 = k * 8u + (size_t)(pair * 2 + 1);
+                t->sc32_buf[bi0] = ((uint32_t)f32_to_f16(m0) << 16) | (uint32_t)f32_to_f16(d0);
+                t->sc32_buf[bi1] = ((uint32_t)f32_to_f16(m1) << 16) | (uint32_t)f32_to_f16(d1);
+                uint8_t *o0 = t->qs_buf + bi0 * 16u;
+                uint8_t *o1 = t->qs_buf + bi1 * 16u;
+                const uint8_t *qp = q + pair * 32;
+                for (int l = 0; l < 16; l++) {
+                    o0[l] = (uint8_t)((qp[l] & 0x0fu) | ((qp[l + 16] & 0x0fu) << 4));
+                    o1[l] = (uint8_t)((qp[l] >> 4)    | ((qp[l + 16] >> 4)    << 4));
+                }
+            }
+        }
+    } else {
+        float tmp[256];
+        for (size_t k = t->k_start; k < t->k_end; k++) {
+            dequant_q6_k_block(t->src + k * 210u, tmp);
+            for (int sub = 0; sub < 8; sub++) {
+                size_t bi = k * 8u + (size_t)sub;
+                quantize_32_to_q8_soa(tmp + sub * 32, t->qs_buf + bi * 32u, &t->sc16_buf[bi]);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void run_parallel_repack(const uint8_t *src, uint8_t *qs_buf, uint32_t *sc32_buf, uint16_t *sc16_buf, size_t n_k, int is_q6k) {
+    const int n_thr = (n_k >= 1024) ? 8 : 1;
+    if (n_thr == 1) {
+        RepackTask t = { src, qs_buf, sc32_buf, sc16_buf, 0, n_k, is_q6k };
+        repack_worker(&t);
+        return;
+    }
+    pthread_t th[8];
+    RepackTask tasks[8];
+    for (int i = 0; i < n_thr; i++) {
+        size_t s = (n_k * (size_t)i) / (size_t)n_thr;
+        size_t e = (n_k * (size_t)(i + 1)) / (size_t)n_thr;
+        tasks[i] = (RepackTask){ src, qs_buf, sc32_buf, sc16_buf, s, e, is_q6k };
+        pthread_create(&th[i], NULL, repack_worker, &tasks[i]);
+    }
+    for (int i = 0; i < n_thr; i++) pthread_join(th[i], NULL);
+}
+
 static int upload_mat(GpuCtx *g, const GgufFile *gf, const char *name, GpuMat *m, uint64_t *vram_cursor, int keep_host, int count_in_bw) {
     const GgufTensor *t = find_tensor(gf, name);
     if (!t) { fprintf(stderr, "Missing tensor %s\n", name); return -1; }
@@ -637,34 +707,7 @@ static int upload_mat(GpuCtx *g, const GgufFile *gf, const char *name, GpuMat *m
         sc_bytes = nb * 4u;
         qs_buf = (uint8_t *)malloc(qs_bytes);
         sc32_buf = (uint32_t *)malloc(sc_bytes);
-        size_t n_k = nb / 8u; // 256 weights per Q4_K block = 8 x 32-weight Q4_KM blocks
-        for (size_t k = 0; k < n_k; k++) {
-            const uint8_t *blk = src + k * 144u;
-            uint16_t d16, dm16; memcpy(&d16, blk, 2); memcpy(&dm16, blk + 2, 2);
-            float d = f16_to_f32(d16), dmin = f16_to_f32(dm16);
-            const uint8_t *scales = blk + 4;
-            const uint8_t *q = blk + 16;
-            for (int pair = 0; pair < 4; pair++) {
-                uint8_t sc0, mn0, sc1, mn1;
-                get_scale_min_k4(pair * 2 + 0, scales, &sc0, &mn0);
-                get_scale_min_k4(pair * 2 + 1, scales, &sc1, &mn1);
-                float d0 = d * (float)sc0, m0 = dmin * (float)mn0;
-                float d1 = d * (float)sc1, m1 = dmin * (float)mn1;
-
-                size_t bi0 = k * 8u + (size_t)(pair * 2 + 0);
-                size_t bi1 = k * 8u + (size_t)(pair * 2 + 1);
-                sc32_buf[bi0] = ((uint32_t)f32_to_f16(m0) << 16) | (uint32_t)f32_to_f16(d0);
-                sc32_buf[bi1] = ((uint32_t)f32_to_f16(m1) << 16) | (uint32_t)f32_to_f16(d1);
-
-                uint8_t *o0 = qs_buf + bi0 * 16u;
-                uint8_t *o1 = qs_buf + bi1 * 16u;
-                const uint8_t *qp = q + pair * 32;
-                for (int l = 0; l < 16; l++) {
-                    o0[l] = (uint8_t)((qp[l] & 0x0fu) | ((qp[l + 16] & 0x0fu) << 4));
-                    o1[l] = (uint8_t)((qp[l] >> 4)    | ((qp[l + 16] >> 4)    << 4));
-                }
-            }
-        }
+        run_parallel_repack(src, qs_buf, sc32_buf, NULL, nb / 8u, 0);
     } else if (t->type == GGML_Q4_0) {
         m->is_q8 = 0;
         qs_bytes = nb * 16u;
@@ -684,15 +727,7 @@ static int upload_mat(GpuCtx *g, const GgufFile *gf, const char *name, GpuMat *m
         sc_bytes = nb * 2u;
         qs_buf = (uint8_t *)malloc(qs_bytes);
         sc16_buf = (uint16_t *)malloc(sc_bytes);
-        size_t n_k = nb / 8u;
-        float tmp[256];
-        for (size_t k = 0; k < n_k; k++) {
-            dequant_q6_k_block(src + k * 210u, tmp);
-            for (int sub = 0; sub < 8; sub++) {
-                size_t bi = k * 8u + (size_t)sub;
-                quantize_32_to_q8_soa(tmp + sub * 32, qs_buf + bi * 32u, &sc16_buf[bi]);
-            }
-        }
+        run_parallel_repack(src, qs_buf, NULL, sc16_buf, nb / 8u, 1);
     } else {
         fprintf(stderr, "Unsupported tensor %s type %u\n", name, t->type);
         return -1;
@@ -745,23 +780,24 @@ static inline void cb_w(CmdBuf *cb, uint32_t dw) {
 static void cb_bind(CmdBuf *cb, int s) {
     if (cb->cur_sh == s) return;
     static const uint32_t r1[SH_COUNT] = {
-        10u | (2u << 6) | (0xc0u << 12) | (1u << 21), // SH_GEMV_Q4KM:  44 VGPR, 24 SGPR
-        10u | (2u << 6) | (0xc0u << 12) | (1u << 21), // SH_GEMV_Q8:    44 VGPR, 24 SGPR
+        15u | (2u << 6) | (0xc0u << 12) | (1u << 21), // SH_GEMV_Q4KM:  64 VGPR, 24 SGPR (64L 4-row burst)
+        12u | (2u << 6) | (0xc0u << 12) | (1u << 21), // SH_GEMV_Q8:    52 VGPR, 24 SGPR (64L 4-row burst)
         3u  | (1u << 6) | (0xc0u << 12) | (1u << 21), // SH_EMBED_Q4KM: 16 VGPR, 16 SGPR
         3u  | (2u << 6) | (0xc0u << 12) | (1u << 21), // SH_RMSNORM:    16 VGPR, 24 SGPR
         3u  | (2u << 6) | (0xc0u << 12) | (1u << 21), // SH_ADD_RMS:    16 VGPR, 24 SGPR
         3u  | (1u << 6) | (0xc0u << 12) | (1u << 21), // SH_ROPE_LLAMA: 16 VGPR, 16 SGPR
         2u  | (1u << 6) | (0xc0u << 12) | (1u << 21), // SH_SWIGLU:     12 VGPR, 16 SGPR
-        6u  | (3u << 6) | (0xc0u << 12) | (1u << 21), // SH_ATTN_GQA4:  28 VGPR, 32 SGPR
-        14u | (2u << 6) | (0xc0u << 12) | (1u << 21), // SH_GEMM8_Q4KM: 60 VGPR, 24 SGPR
-        14u | (2u << 6) | (0xc0u << 12) | (1u << 21), // SH_GEMM8_Q8:   60 VGPR, 24 SGPR
+        7u  | (3u << 6) | (0xc0u << 12) | (1u << 21), // SH_ATTN_GQA4:  32 VGPR, 32 SGPR (FlashAttn FP16)
+        15u | (2u << 6) | (0xc0u << 12) | (1u << 21), // SH_GEMM8_Q4KM: 64 VGPR, 24 SGPR (2-row 32r/WG)
+        15u | (2u << 6) | (0xc0u << 12) | (1u << 21), // SH_GEMM8_Q8:   64 VGPR, 24 SGPR (2-row 32r/WG)
         2u  | (1u << 6) | (0xc0u << 12) | (1u << 21), // SH_EMBED_Q8:   12 VGPR, 16 SGPR
+        3u  | (1u << 6) | (0xc0u << 12) | (1u << 21), // SH_ROPE_KV_F16: 16 VGPR, 16 SGPR
     };
     static const uint32_t r2[SH_COUNT] = {
         (10u << 1) | (1u << 7), (10u << 1) | (1u << 7), (8u << 1) | (1u << 7), (10u << 1) | (1u << 7),
-        (12u << 1) | (1u << 7), (6u << 1) | (1u << 7),  (6u << 1) | (1u << 7), (14u << 1) | (1u << 7),
-        (10u << 1) | (1u << 7) | (32u << 15), (10u << 1) | (1u << 7) | (32u << 15), // 16 KiB LDS!
-        (8u << 1) | (1u << 7),
+        (12u << 1) | (1u << 7), (6u << 1) | (1u << 7),  (6u << 1) | (1u << 7), (12u << 1) | (1u << 7),
+        (10u << 1) | (1u << 7) | (34u << 15), (10u << 1) | (1u << 7) | (34u << 15), // 17 KiB LDS!
+        (8u << 1) | (1u << 7),  (10u << 1) | (1u << 7),
     };
     uint64_t mc = cb->vram_start + SHADER_BASE_BAR0 + (uint64_t)s * SHADER_SLOT_STRIDE;
     cb_w(cb, PACKET3_COMPUTE(PACKET3_SET_SH_REG, 1)); cb_w(cb, mmCOMPUTE_NUM_THREAD_X - SH_START);
@@ -788,7 +824,7 @@ static void cb_gemv(CmdBuf *cb, const GpuMat *m, uint64_t x_va, uint64_t y_va) {
         (uint32_t)y_va, (uint32_t)(y_va >> 32),
         (uint32_t)m->rows, (uint32_t)(m->cols / 32)
     };
-    cb_disp(cb, m->is_q8 ? SH_GEMV_Q8 : SH_GEMV_Q4KM, (uint32_t)((m->rows + 7) / 8), ud, 10);
+    cb_disp(cb, m->is_q8 ? SH_GEMV_Q8 : SH_GEMV_Q4KM, (uint32_t)((m->rows + 3) / 4), ud, 10);
 }
 static void cb_gemm8(CmdBuf *cb, const GpuMat *m, uint64_t x_va, uint64_t y_va) {
     uint32_t ud[10] = {
@@ -798,7 +834,7 @@ static void cb_gemm8(CmdBuf *cb, const GpuMat *m, uint64_t x_va, uint64_t y_va) 
         (uint32_t)y_va, (uint32_t)(y_va >> 32),
         (uint32_t)m->rows, (uint32_t)(m->cols / 32)
     };
-    cb_disp(cb, m->is_q8 ? SH_GEMM8_Q8 : SH_GEMM8_Q4KM, (uint32_t)((m->rows + 15) / 16), ud, 10);
+    cb_disp(cb, m->is_q8 ? SH_GEMM8_Q8 : SH_GEMM8_Q4KM, (uint32_t)((m->rows + 31) / 32), ud, 10);
 }
 static void cb_sync_l1(CmdBuf *cb) {
     cb_w(cb, PACKET3(PACKET3_EVENT_WRITE, 0)); cb_w(cb, 0x0407u);
@@ -813,12 +849,13 @@ static float *gpu_forward_mistral(const GgufFile *gf, const MistralModel *m, Gpu
     uint64_t v_x   = act + 0x000000ULL;
     uint64_t v_xb  = act + 0x040000ULL;
     uint64_t v_xb2 = act + 0x080000ULL;
-    uint64_t v_q   = act + 0x0c0000ULL;
-    uint64_t v_hb  = act + 0x100000ULL;
-    uint64_t v_hb2 = act + 0x180000ULL;
-    uint64_t v_att = act + 0x400000ULL; // 32 heads * 16384 B = 512 KiB (up to 4096 ctx!)
-    uint64_t v_kc  = g->vram_start + MISTRAL_KC_VRAM_OFF; // 32 * 4096 * 1024 * 4 = 512 MiB
-    uint64_t v_vc  = g->vram_start + MISTRAL_VC_VRAM_OFF; // 32 * 4096 * 1024 * 4 = 512 MiB
+    uint64_t v_q    = act + 0x0c0000ULL;
+    uint64_t v_ktmp = act + 0x0e0000ULL; // 64 KiB FP32 scratch for K before RoPE->FP16 KV
+    uint64_t v_vtmp = act + 0x0f0000ULL; // 64 KiB FP32 scratch for V before FP16 KV
+    uint64_t v_hb   = act + 0x100000ULL;
+    uint64_t v_hb2  = act + 0x180000ULL;
+    uint64_t v_kc   = g->vram_start + MISTRAL_KC_VRAM_OFF; // 32 * 8192 * 1024 * 2 = 512 MiB (FP16!)
+    uint64_t v_vc   = g->vram_start + MISTRAL_VC_VRAM_OFF; // 32 * 8192 * 1024 * 2 = 512 MiB (FP16!)
 
     uint64_t y_host_va = HOST_GART_VA + HOST_Y_OFF;
     uint64_t fence_va  = HOST_GART_VA + HOST_FENCE_OFF;
@@ -856,34 +893,39 @@ static float *gpu_forward_mistral(const GgufFile *gf, const MistralModel *m, Gpu
     cb_sync_l1(&cb);
 
     for (int l = 0; l < gf->n_layers; l++) {
-        uint64_t loff_b = (uint64_t)l * (uint64_t)MISTRAL_MAX_CTX * (uint64_t)kv_dim * 4ULL;
-        uint64_t k_cur = v_kc + loff_b + (uint64_t)pos * (uint64_t)kv_dim * 4ULL;
-        uint64_t v_cur = v_vc + loff_b + (uint64_t)pos * (uint64_t)kv_dim * 4ULL;
+        uint64_t loff_b = (uint64_t)l * (uint64_t)MISTRAL_MAX_CTX * (uint64_t)kv_dim * 2ULL;
+        uint64_t k_cur  = v_kc + loff_b + (uint64_t)pos * (uint64_t)kv_dim * 2ULL;
+        uint64_t v_cur  = v_vc + loff_b + (uint64_t)pos * (uint64_t)kv_dim * 2ULL;
 
-        // 1. Concurrent Q, K, V GEMVs (K, V straight into VRAM KV cache!)
+        // 1. Concurrent Q, K, V GEMVs (K, V into FP32 scratch; converted to FP16 in step 2)
         cb_gemv(&cb, &m->L[l].wq, v_xb, v_q);
-        cb_gemv(&cb, &m->L[l].wk, v_xb, k_cur);
-        cb_gemv(&cb, &m->L[l].wv, v_xb, v_cur);
+        cb_gemv(&cb, &m->L[l].wk, v_xb, v_ktmp);
+        cb_gemv(&cb, &m->L[l].wv, v_xb, v_vtmp);
         cb_sync_l1(&cb);
 
-        // 2. Standard LLaMA/Mistral interleaved RoPE on Q (32 waves) and K_cur (8 waves)
+        // 2. Concurrent Q RoPE (32 waves) + Fused K RoPE & V FP32->FP16 KV store (8 waves)
         uint32_t ud_rq[6] = { (uint32_t)v_q, (uint32_t)(v_q >> 32), (uint32_t)rope_pos, (uint32_t)(rope_pos >> 32), 0, 0 };
-        uint32_t ud_rk[6] = { (uint32_t)k_cur, (uint32_t)(k_cur >> 32), (uint32_t)rope_pos, (uint32_t)(rope_pos >> 32), 0, 0 };
+        uint32_t ud_rkv[10] = {
+            (uint32_t)v_ktmp, (uint32_t)(v_ktmp >> 32),
+            (uint32_t)v_vtmp, (uint32_t)(v_vtmp >> 32),
+            (uint32_t)rope_pos, (uint32_t)(rope_pos >> 32),
+            (uint32_t)k_cur, (uint32_t)(k_cur >> 32),
+            (uint32_t)v_cur, (uint32_t)(v_cur >> 32)
+        };
         cb_disp(&cb, SH_ROPE_LLAMA, (uint32_t)gf->n_heads, ud_rq, 6);
-        cb_disp(&cb, SH_ROPE_LLAMA, (uint32_t)gf->n_kv_heads, ud_rk, 6);
+        cb_disp(&cb, SH_ROPE_KV_F16, (uint32_t)gf->n_kv_heads, ud_rkv, 10);
         cb_sync_l1(&cb);
 
-        // 3. 4:1 GQA Attention (32 wavefronts -> writes v_xb [dim=4096])
+        // 3. Single-Pass Coalesced FP16 FlashAttention (32 waves, 0B att scratch -> v_xb)
         uint64_t kc_l = v_kc + loff_b, vc_l = v_vc + loff_b;
-        uint32_t ud_att[14] = {
+        uint32_t ud_att[12] = {
             (uint32_t)v_q, (uint32_t)(v_q >> 32),
             (uint32_t)kc_l, (uint32_t)(kc_l >> 32),
             (uint32_t)vc_l, (uint32_t)(vc_l >> 32),
             (uint32_t)v_xb, (uint32_t)(v_xb >> 32),
-            (uint32_t)v_att, (uint32_t)(v_att >> 32),
             (uint32_t)(pos + 1), (uint32_t)hd, (uint32_t)kv_dim, inv_shd
         };
-        cb_disp(&cb, SH_ATTN_GQA4, (uint32_t)gf->n_heads, ud_att, 14);
+        cb_disp(&cb, SH_ATTN_GQA4, (uint32_t)gf->n_heads, ud_att, 12);
         cb_sync_l1(&cb);
 
         // 4. Wo [4096, 4096] -> v_xb2, then FUSED ResAdd + FFN RMSNorm -> v_xb
@@ -976,12 +1018,13 @@ static float *gpu_prefill8_mistral(const GgufFile *gf, const MistralModel *m, Gp
     uint64_t v_x   = act + 0x000000ULL; // 8 * 16 KiB = 128 KiB
     uint64_t v_xb  = act + 0x040000ULL; // 128 KiB
     uint64_t v_xb2 = act + 0x080000ULL; // 128 KiB
-    uint64_t v_q   = act + 0x0c0000ULL; // 128 KiB
-    uint64_t v_hb  = act + 0x100000ULL; // 8 * 56 KiB = 448 KiB
-    uint64_t v_hb2 = act + 0x180000ULL; // 448 KiB
-    uint64_t v_att = act + 0x400000ULL; // 8 * 512 KiB = 4 MiB (1 dedicated slice per batch token!)
-    uint64_t v_kc  = g->vram_start + MISTRAL_KC_VRAM_OFF;
-    uint64_t v_vc  = g->vram_start + MISTRAL_VC_VRAM_OFF;
+    uint64_t v_q    = act + 0x0c0000ULL; // 128 KiB
+    uint64_t v_ktmp = act + 0x0e0000ULL; // 64 KiB (8 * 4 KiB FP32 K scratch)
+    uint64_t v_vtmp = act + 0x0f0000ULL; // 64 KiB (8 * 4 KiB FP32 V scratch)
+    uint64_t v_hb   = act + 0x100000ULL; // 8 * 56 KiB = 448 KiB
+    uint64_t v_hb2  = act + 0x180000ULL; // 448 KiB
+    uint64_t v_kc   = g->vram_start + MISTRAL_KC_VRAM_OFF;
+    uint64_t v_vc   = g->vram_start + MISTRAL_VC_VRAM_OFF;
 
     uint64_t y_host_va = HOST_GART_VA + HOST_Y_OFF;
     uint64_t fence_va  = HOST_GART_VA + HOST_FENCE_OFF;
@@ -1026,43 +1069,51 @@ static float *gpu_prefill8_mistral(const GgufFile *gf, const MistralModel *m, Gp
     cb_sync_l1(&cb);
 
     for (int l = 0; l < gf->n_layers; l++) {
-        uint64_t loff_b = (uint64_t)l * (uint64_t)MISTRAL_MAX_CTX * kvd_b;
-        uint64_t k_cur0 = v_kc + loff_b + (uint64_t)pos0 * kvd_b;
-        uint64_t v_cur0 = v_vc + loff_b + (uint64_t)pos0 * kvd_b;
+        uint64_t kvd_f16_b = (uint64_t)kv_dim * 2ULL;
+        uint64_t loff_b = (uint64_t)l * (uint64_t)MISTRAL_MAX_CTX * kvd_f16_b;
+        uint64_t k_cur0 = v_kc + loff_b + (uint64_t)pos0 * kvd_f16_b;
+        uint64_t v_cur0 = v_vc + loff_b + (uint64_t)pos0 * kvd_f16_b;
 
-        // 1. Batched 8-token Q, K, V GEMMs (K and V land directly in 8 contiguous KV-cache slots!)
+        // 1. Batched 8-token Q, K, V GEMMs (K, V -> FP32 scratch; packed to FP16 KV in step 2)
         cb_gemm8(&cb, &m->L[l].wq, v_xb, v_q);
-        cb_gemm8(&cb, &m->L[l].wk, v_xb, k_cur0);
-        cb_gemm8(&cb, &m->L[l].wv, v_xb, v_cur0);
+        cb_gemm8(&cb, &m->L[l].wk, v_xb, v_ktmp);
+        cb_gemm8(&cb, &m->L[l].wv, v_xb, v_vtmp);
         cb_sync_l1(&cb);
 
-        // 2. Interleaved RoPE on Q[0..n_valid-1] and K[0..n_valid-1] in parallel
+        // 2. Parallel Q RoPE + Fused K RoPE & V FP32->FP16 KV store for b=0..n_valid-1
         for (int b = 0; b < n_valid; b++) {
             uint64_t q_b  = v_q    + (uint64_t)b * dim_b;
-            uint64_t k_b  = k_cur0 + (uint64_t)b * kvd_b;
+            uint64_t kt_b = v_ktmp + (uint64_t)b * kvd_b;
+            uint64_t vt_b = v_vtmp + (uint64_t)b * kvd_b;
+            uint64_t k_b  = k_cur0 + (uint64_t)b * kvd_f16_b;
+            uint64_t v_b  = v_cur0 + (uint64_t)b * kvd_f16_b;
             uint64_t rp_b = m->rope_cs_vram + (uint64_t)(pos0 + b) * 512ULL;
             uint32_t ud_rq[6] = { (uint32_t)q_b, (uint32_t)(q_b >> 32), (uint32_t)rp_b, (uint32_t)(rp_b >> 32), 0, 0 };
-            uint32_t ud_rk[6] = { (uint32_t)k_b, (uint32_t)(k_b >> 32), (uint32_t)rp_b, (uint32_t)(rp_b >> 32), 0, 0 };
+            uint32_t ud_rkv[10] = {
+                (uint32_t)kt_b, (uint32_t)(kt_b >> 32),
+                (uint32_t)vt_b, (uint32_t)(vt_b >> 32),
+                (uint32_t)rp_b, (uint32_t)(rp_b >> 32),
+                (uint32_t)k_b,  (uint32_t)(k_b >> 32),
+                (uint32_t)v_b,  (uint32_t)(v_b >> 32)
+            };
             cb_disp(&cb, SH_ROPE_LLAMA, (uint32_t)gf->n_heads, ud_rq, 6);
-            cb_disp(&cb, SH_ROPE_LLAMA, (uint32_t)gf->n_kv_heads, ud_rk, 6);
+            cb_disp(&cb, SH_ROPE_KV_F16, (uint32_t)gf->n_kv_heads, ud_rkv, 10);
         }
         cb_sync_l1(&cb);
 
-        // 3. Causal 4:1 GQA Attention across all n_valid tokens in parallel (dedicated 512 KiB v_att slice each!)
+        // 3. Single-Pass Coalesced FP16 FlashAttention across all n_valid tokens in parallel!
         uint64_t kc_l = v_kc + loff_b, vc_l = v_vc + loff_b;
         for (int b = 0; b < n_valid; b++) {
-            uint64_t q_b   = v_q   + (uint64_t)b * dim_b;
-            uint64_t xb_b  = v_xb  + (uint64_t)b * dim_b;
-            uint64_t att_b = v_att + (uint64_t)b * 0x80000ULL; // 512 KiB per token
-            uint32_t ud_att[14] = {
+            uint64_t q_b  = v_q  + (uint64_t)b * dim_b;
+            uint64_t xb_b = v_xb + (uint64_t)b * dim_b;
+            uint32_t ud_att[12] = {
                 (uint32_t)q_b, (uint32_t)(q_b >> 32),
                 (uint32_t)kc_l, (uint32_t)(kc_l >> 32),
                 (uint32_t)vc_l, (uint32_t)(vc_l >> 32),
                 (uint32_t)xb_b, (uint32_t)(xb_b >> 32),
-                (uint32_t)att_b, (uint32_t)(att_b >> 32),
                 (uint32_t)(pos0 + b + 1), (uint32_t)hd, (uint32_t)kv_dim, inv_shd
             };
-            cb_disp(&cb, SH_ATTN_GQA4, (uint32_t)gf->n_heads, ud_att, 14);
+            cb_disp(&cb, SH_ATTN_GQA4, (uint32_t)gf->n_heads, ud_att, 12);
         }
         cb_sync_l1(&cb);
 

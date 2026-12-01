@@ -55,315 +55,270 @@ static inline void emit_dpp16_sum(uint32_t *out, int *n, uint32_t vreg) {
     }
 }
 
+// 64-bit vector + scalar unsigned add: v[dst:dst+1] = v[src:src+1] + sgpr
+static inline void emit_vadd64_s(uint32_t *out, int *n, uint32_t dst, uint32_t src, uint32_t s) {
+    out[(*n)++] = VOP2(0x19u, dst, src, s);
+    out[(*n)++] = VOP1(0x01u, dst + 1, VGPR(src + 1));
+    out[(*n)++] = VOP2(0x1cu, dst + 1, dst + 1, IMM(0));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// 1. SH_GEMV_Q4_KM: 2-Row-Reuse Coalesced 16-lane/row Q4_K (lossless SoA!)
-//    Each 32-weight block stores:
-//      qs_ptr: 16 bytes (byte l holds w[l] in low nibble, w[l+16] in high nibble)
-//      sc_ptr: 4 bytes = uint32_t (low 16b = d_eff fp16, high 16b = m_eff fp16)
-//    Weight formula: w_i = d_eff * q_i - m_eff  (q_i in 0..15)
-//    Dot product per block: acc += d_eff * dot(q, x) - m_eff * sum(x)
+// 1. SH_GEMV_Q4_KM: 64-Lane Contiguous Burst 4-Row-Reuse Q4_K (lossless SoA!)
+//    All 64 lanes read 64 consecutive 16B blocks of the same row (1,024B contiguous
+//    per flat_load_dwordx4 -> eliminates 2 KiB GDDR5 8-channel stride camping!).
+//    Bursts 4 rows x 1,024B (4 KiB) + 4x sc, double-buffers x_lo/x_hi prefetch
+//    with vmcnt(2), and unpacks nibbles with single-cycle v_cvt_f32_ubyte0..3.
 //    USER_SGPR=10:
-//      s[0:1]=qs_ptr, s[2:3]=sc_ptr, s[4:5]=x_ptr, s[6:7]=y_ptr, s8=rows, s9=nb (cols/32)
-//      s10 = tgid_x (launch groups_x = (rows + 7) / 8)
-//    VGPRs=44 (r1=10), SGPRs=24 (r1=2<<6).
+//      s[0:1]=qs_ptr, s[2:3]=sc_ptr, s[4:5]=x_ptr, s[6:7]=y_ptr, s8=rows, s9=nb (mult of 64)
+//      s10 = tgid_x (launch groups_x = (rows + 3) / 4, threads_x = 64)
+//    VGPRs=64 (r1=15 -> 4 waves/SIMD = 16 waves/CU), SGPRs=24 (r1=2<<6).
 // ─────────────────────────────────────────────────────────────────────────────
 static int build_gemv_q4_km_shader(uint32_t *out) {
     int n = 0;
-    // row0 = (tgid_x << 3) + ((v0 >> 4) << 1)
-    out[n++] = SOP2(0x1cu, 11, IMM(3), 10);             // s11 = tgid_x * 8
-    out[n++] = VOP2(0x10u, 1, 0, IMM(4));               // v1 = v0 >> 4 (0..3)
-    out[n++] = VOP2(0x12u, 1, 1, IMM(1));               // v1 = 0,2,4,6
-    out[n++] = VOP2(0x19u, 1, 1, 11);                   // v1 = row0
-    out[n++] = VOPC(0xdcu, 1, 8);                       // EXEC = (rows > row0)
+    const uint32_t wait_vm2 = SOPP(0x0cu, (2u | (7u << 4) | (2u << 8)));
+    out[n++] = SOP2(0x1cu, 11, IMM(2), 10);             // s11 = row0 = tgid_x * 4
+    out[n++] = SOPC(0x0au, 8, 11);                      // row0 < rows
     int br_done = n++;
 
-    out[n++] = VOP2(0x13u, 2, 0, IMM(15));              // v2 = lane (0..15)
-    out[n++] = VOP2(0x08u, 3, 1, 9);                    // v3 = row0 * nb
-    out[n++] = VOP2(0x19u, 3, 3, VGPR(2));              // v3 = block_idx0
+    out[n++] = SOP2(0x1cu, 13, IMM(4), 9);              // s13 = nb * 16 (qs row stride)
+    out[n++] = SOP2(0x1cu, 14, IMM(2), 9);              // s14 = nb * 4  (sc row stride)
+    out[n++] = SOP2(0x00u, 15, 13, 13);                 // s15 = 2 * s13
+    out[n++] = SOP2(0x00u, 16, 15, 13);                 // s16 = 3 * s13
+    out[n++] = SOP2(0x00u, 17, 14, 14);                 // s17 = 2 * s14
+    out[n++] = SOP2(0x00u, 18, 17, 14);                 // s18 = 3 * s14
+    out[n++] = SOP2(0x24u, 20, 9, 11);                  // s20 = row0 * nb
+    out[n++] = VOP2(0x19u, 49, 0, 20);                  // v49 = block_idx0 = row0*nb + tid
 
-    // s13 = nb * 16 (row qs byte stride), s14 = nb * 4 (row sc byte stride)
-    out[n++] = SOP2(0x1cu, 13, IMM(4), 9);
-    out[n++] = SOP2(0x1cu, 14, IMM(2), 9);
+    out[n++] = VOP2(0x12u, 50, 49, IMM(4));
+    out[n++] = VOP2(0x19u, 6, 50, 0); out[n++] = VOP1(0x01u, 7, 1); out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
+    out[n++] = VOP2(0x12u, 50, 49, IMM(2));
+    out[n++] = VOP2(0x19u, 8, 50, 2); out[n++] = VOP1(0x01u, 9, 3); out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+    out[n++] = VOP2(0x12u, 50, 0, IMM(7));
+    out[n++] = VOP2(0x19u, 10, 50, 4); out[n++] = VOP1(0x01u, 11, 5); out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
 
-    // qs0_cur in v[6:7], qs1_cur in v[34:35] = qs0_cur + nb*16
-    out[n++] = VOP2(0x12u, 4, 3, IMM(4));
-    out[n++] = VOP2(0x19u, 6, 4, 0);
-    out[n++] = VOP1(0x01u, 7, 1);
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = VOP2(0x19u, 34, 6, 13);
-    out[n++] = VOP1(0x01u, 35, VGPR(7));
-    out[n++] = VOP2(0x1cu, 35, 35, IMM(0));
-
-    // sc0_cur in v[8:9], sc1_cur in v[36:37] = sc0_cur + nb*4
-    out[n++] = VOP2(0x12u, 4, 3, IMM(2));               // block_idx0 * 4 bytes!
-    out[n++] = VOP2(0x19u, 8, 4, 2);
-    out[n++] = VOP1(0x01u, 9, 3);
-    out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
-    out[n++] = VOP2(0x19u, 36, 8, 14);
-    out[n++] = VOP1(0x01u, 37, VGPR(9));
-    out[n++] = VOP2(0x1cu, 37, 37, IMM(0));
-
-    // x_cur in v[10:11] = x_ptr + lane * 128
-    out[n++] = VOP2(0x12u, 4, 2, IMM(7));
-    out[n++] = VOP2(0x19u, 10, 4, 4);
-    out[n++] = VOP1(0x01u, 11, 5);
-    out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
-
-    out[n++] = VOP1(0x01u, 3, IMM(0));                  // v3 = acc0 = 0.0f
-    out[n++] = VOP1(0x01u, 4, IMM(0));                  // v4 = acc1 = 0.0f
-    out[n++] = SOP2(0x1eu, 12, IMM(4), 9);              // s12 = nb / 16
+    for (int r = 0; r < 4; r++) out[n++] = VOP1(0x01u, 2u + (uint32_t)r, IMM(0));
+    out[n++] = SOP2(0x1eu, 12, IMM(6), 9);              // s12 = nb / 64
+    out[n++] = SOP1(0x00u, 19, LIT); out[n++] = 0x0f0f0f0fu;
 
     int loop_idx = n;
-    // Issue ALL 4 weight loads (row0 qs+sc_dw, row1 qs+sc_dw) concurrently!
-    out[n++] = 0xdc5c0000u; out[n++] = (12u << 24) | 6u;  // qs0   -> v[12:15]
-    out[n++] = 0xdc500000u; out[n++] = (16u << 24) | 8u;  // sc0dw -> v16 (lo=d0, hi=m0)
-    out[n++] = 0xdc5c0000u; out[n++] = (26u << 24) | 34u; // qs1   -> v[26:29]
-    out[n++] = 0xdc500000u; out[n++] = (30u << 24) | 36u; // sc1dw -> v30 (lo=d1, hi=m1)
+    // Burst all 4 rows' qs (4x 1024B) + sc (4x 256B) + dw=0 & dw=1 x_lo/x_hi concurrently
+    out[n++] = 0xdc5c0000u; out[n++] = (12u << 24) | 6u;
+    emit_vadd64_s(out, &n, 49, 6, 13); out[n++] = 0xdc5c0000u; out[n++] = (16u << 24) | 49u;
+    emit_vadd64_s(out, &n, 49, 6, 15); out[n++] = 0xdc5c0000u; out[n++] = (20u << 24) | 49u;
+    emit_vadd64_s(out, &n, 49, 6, 16); out[n++] = 0xdc5c0000u; out[n++] = (24u << 24) | 49u;
 
-    out[n++] = VOP1(0x01u, 38, VGPR(10));               // x_lo_scan
-    out[n++] = VOP1(0x01u, 39, VGPR(11));
-    out[n++] = VOP2(0x19u, 40, 10, IMM(64));            // x_hi_scan = x_cur + 64
-    out[n++] = VOP1(0x01u, 41, VGPR(11));
-    out[n++] = VOP2(0x1cu, 41, 41, IMM(0));
+    out[n++] = 0xdc500000u; out[n++] = (28u << 24) | 8u;
+    emit_vadd64_s(out, &n, 49, 8, 14); out[n++] = 0xdc500000u; out[n++] = (29u << 24) | 49u;
+    emit_vadd64_s(out, &n, 49, 8, 17); out[n++] = 0xdc500000u; out[n++] = (30u << 24) | 49u;
+    emit_vadd64_s(out, &n, 49, 8, 18); out[n++] = 0xdc500000u; out[n++] = (31u << 24) | 49u;
 
-    out[n++] = VOP1(0x01u, 31, IMM(0));                 // v31 = sum_x (shared!)
-    out[n++] = VOP1(0x01u, 32, IMM(0));                 // v32 = dot0
-    out[n++] = VOP1(0x01u, 33, IMM(0));                 // v33 = dot1
+    out[n++] = VOP1(0x01u, 49, VGPR(10)); out[n++] = VOP1(0x01u, 50, VGPR(11));
+    out[n++] = VOP2(0x19u, 51, 10, IMM(64)); out[n++] = VOP1(0x01u, 52, VGPR(11)); out[n++] = VOP2(0x1cu, 52, 52, IMM(0));
+
+    out[n++] = 0xdc5c0000u; out[n++] = (41u << 24) | 49u; // dw=0 x_lo (buf A)
+    out[n++] = 0xdc5c0000u; out[n++] = (45u << 24) | 51u; // dw=0 x_hi (buf A)
+    out[n++] = VOP2(0x19u, 49, 49, IMM(16)); out[n++] = VOP2(0x1cu, 50, 50, IMM(0));
+    out[n++] = VOP2(0x19u, 51, 51, IMM(16)); out[n++] = VOP2(0x1cu, 52, 52, IMM(0));
+    out[n++] = 0xdc5c0000u; out[n++] = (55u << 24) | 49u; // dw=1 x_lo (buf B)
+    out[n++] = 0xdc5c0000u; out[n++] = (59u << 24) | 51u; // dw=1 x_hi (buf B)
+
+    for (int r = 0; r < 4; r++) out[n++] = VOP1(0x01u, 36u + (uint32_t)r, IMM(0));
+    out[n++] = VOP1(0x01u, 40, IMM(0));
+
+    out[n++] = wait_vm2;
+
+    for (int r = 0; r < 4; r++) {
+        out[n++] = VOP2(0x10u, 32u + (uint32_t)r, 28u + (uint32_t)r, IMM(16));
+        out[n++] = VOP1(0x0bu, 32u + (uint32_t)r, VGPR(32u + (uint32_t)r));
+        out[n++] = VOP1(0x0bu, 28u + (uint32_t)r, VGPR(28u + (uint32_t)r));
+    }
 
     for (int dw = 0; dw < 4; dw++) {
-        uint32_t q0 = 12u + (uint32_t)dw;
-        uint32_t q1 = 26u + (uint32_t)dw;
-        out[n++] = 0xdc5c0000u; out[n++] = (18u << 24) | 38u; // x_lo[0..3] -> v[18:21]
-        out[n++] = 0xdc5c0000u; out[n++] = (22u << 24) | 40u; // x_hi[0..3] -> v[22:25]
-        out[n++] = SOPP(0x0cu, 0);
-        if (dw == 0) {
-            // Unpack (d0, m0) -> (v16, v42) and (d1, m1) -> (v30, v43)
-            out[n++] = VOP2(0x10u, 42, 16, IMM(16));    // v42 = sc0dw >> 16
-            out[n++] = VOP1(0x0bu, 42, VGPR(42));       // m0 f16->f32
-            out[n++] = VOP1(0x0bu, 16, VGPR(16));       // d0 f16->f32
-            out[n++] = VOP2(0x10u, 43, 30, IMM(16));    // v43 = sc1dw >> 16
-            out[n++] = VOP1(0x0bu, 43, VGPR(43));       // m1 f16->f32
-            out[n++] = VOP1(0x0bu, 30, VGPR(30));       // d1 f16->f32
-        }
-        for (int b = 0; b < 4; b++) {
-            uint32_t xlo = 18u + (uint32_t)b;
-            uint32_t xhi = 22u + (uint32_t)b;
-            // Shared sum_x
-            out[n++] = VOP2(0x01u, 31, 31, VGPR(xlo));
-            out[n++] = VOP2(0x01u, 31, 31, VGPR(xhi));
-            // Row 0 lo & hi
-            out[n++] = VOP2(0x13u, 17, q0, IMM(15));
-            out[n++] = VOP1(0x06u, 17, VGPR(17));
-            out[n++] = VOP2(0x16u, 32, xlo, VGPR(17));
-            out[n++] = VOP2(0x10u, q0, q0, IMM(4));
-            out[n++] = VOP2(0x13u, 17, q0, IMM(15));
-            out[n++] = VOP1(0x06u, 17, VGPR(17));
-            out[n++] = VOP2(0x16u, 32, xhi, VGPR(17));
-            // Row 1 lo & hi (reusing xlo & xhi!)
-            out[n++] = VOP2(0x13u, 17, q1, IMM(15));
-            out[n++] = VOP1(0x06u, 17, VGPR(17));
-            out[n++] = VOP2(0x16u, 33, xlo, VGPR(17));
-            out[n++] = VOP2(0x10u, q1, q1, IMM(4));
-            out[n++] = VOP2(0x13u, 17, q1, IMM(15));
-            out[n++] = VOP1(0x06u, 17, VGPR(17));
-            out[n++] = VOP2(0x16u, 33, xhi, VGPR(17));
-            if (b < 3) {
-                out[n++] = VOP2(0x10u, q0, q0, IMM(4));
-                out[n++] = VOP2(0x10u, q1, q1, IMM(4));
+        uint32_t xlo_base = (dw & 1) ? 55u : 41u;
+        uint32_t xhi_base = (dw & 1) ? 59u : 45u;
+        if (dw > 0) {
+            if (dw < 3) {
+                uint32_t next_lo = ((dw + 1) & 1) ? 55u : 41u;
+                uint32_t next_hi = ((dw + 1) & 1) ? 59u : 45u;
+                out[n++] = VOP2(0x19u, 49, 49, IMM(16)); out[n++] = VOP2(0x1cu, 50, 50, IMM(0));
+                out[n++] = VOP2(0x19u, 51, 51, IMM(16)); out[n++] = VOP2(0x1cu, 52, 52, IMM(0));
+                out[n++] = 0xdc5c0000u; out[n++] = (next_lo << 24) | 49u;
+                out[n++] = 0xdc5c0000u; out[n++] = (next_hi << 24) | 51u;
+                out[n++] = wait_vm2;
+            } else {
+                out[n++] = SOPP(0x0cu, 0);
             }
         }
-        if (dw < 3) {
-            out[n++] = VOP2(0x19u, 38, 38, IMM(16));
-            out[n++] = VOP2(0x1cu, 39, 39, IMM(0));
-            out[n++] = VOP2(0x19u, 40, 40, IMM(16));
-            out[n++] = VOP2(0x1cu, 41, 41, IMM(0));
+        for (int b = 0; b < 4; b++) {
+            out[n++] = VOP2(0x01u, 40, 40, VGPR(xlo_base + (uint32_t)b));
+            out[n++] = VOP2(0x01u, 40, 40, VGPR(xhi_base + (uint32_t)b));
+        }
+        for (int r = 0; r < 4; r++) {
+            uint32_t qr = 12u + (uint32_t)r * 4u + (uint32_t)dw;
+            uint32_t dr = 36u + (uint32_t)r;
+            out[n++] = VOP2(0x13u, 63, qr, 19);
+            for (int b = 0; b < 4; b++) {
+                out[n++] = VOP1(0x11u + (uint32_t)b, 1, VGPR(63));
+                out[n++] = VOP2(0x16u, dr, xlo_base + (uint32_t)b, VGPR(1));
+            }
+            out[n++] = VOP2(0x10u, 63, qr, IMM(4));
+            out[n++] = VOP2(0x13u, 63, 63, 19);
+            for (int b = 0; b < 4; b++) {
+                out[n++] = VOP1(0x11u + (uint32_t)b, 1, VGPR(63));
+                out[n++] = VOP2(0x16u, dr, xhi_base + (uint32_t)b, VGPR(1));
+            }
         }
     }
 
-    // acc0 += d0*dot0 - m0*sum_x;  acc1 += d1*dot1 - m1*sum_x
-    out[n++] = VOP2(0x16u, 3, 32, VGPR(16));            // v3 += d0 * dot0
-    out[n++] = VOP2(0x05u, 17, 31, VGPR(42));           // v17 = m0 * sum_x
-    out[n++] = VOP2(0x02u, 3, 17, VGPR(3));             // v3 = v3 - v17
-    out[n++] = VOP2(0x16u, 4, 33, VGPR(30));            // v4 += d1 * dot1
-    out[n++] = VOP2(0x05u, 17, 31, VGPR(43));           // v17 = m1 * sum_x
-    out[n++] = VOP2(0x02u, 4, 17, VGPR(4));             // v4 = v4 - v17
+    for (int r = 0; r < 4; r++) {
+        out[n++] = VOP2(0x16u, 2u + (uint32_t)r, 36u + (uint32_t)r, VGPR(28u + (uint32_t)r));
+        out[n++] = VOP2(0x05u, 1, 40, VGPR(32u + (uint32_t)r));
+        out[n++] = VOP2(0x02u, 2u + (uint32_t)r, 1, VGPR(2u + (uint32_t)r));
+    }
 
-    // Advance pointers (16 lanes: qs += 256B, sc += 64B, x += 2048B)
-    out[n++] = VOP2(0x19u, 6, 6, LIT); out[n++] = 256u;
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = VOP2(0x19u, 34, 34, LIT); out[n++] = 256u;
-    out[n++] = VOP2(0x1cu, 35, 35, IMM(0));
-    out[n++] = VOP2(0x19u, 8, 8, IMM(64));
-    out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
-    out[n++] = VOP2(0x19u, 36, 36, IMM(64));
-    out[n++] = VOP2(0x1cu, 37, 37, IMM(0));
-    out[n++] = VOP2(0x19u, 10, 10, LIT); out[n++] = 2048u;
-    out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
+    out[n++] = VOP2(0x19u, 6, 6, LIT); out[n++] = 1024u; out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
+    out[n++] = VOP2(0x19u, 8, 8, LIT); out[n++] = 256u;  out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+    out[n++] = VOP2(0x19u, 10, 10, LIT); out[n++] = 8192u; out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
 
     out[n++] = SOP2(0x01u, 12, IMM(1), 12);
     out[n++] = SOPC(0x08u, IMM(0), 12);
-    int br_loop = n++;
-    out[br_loop] = SOPP(0x05u, loop_idx - (br_loop + 1));
+    int br_loop = n++; out[br_loop] = SOPP(0x05u, loop_idx - (br_loop + 1));
 
-    // Reduce BOTH acc0 (v3) and acc1 (v4) via 4-step DPP!
-    emit_dpp16_sum(out, &n, 3);
-    emit_dpp16_sum(out, &n, 4);
+    for (int r = 0; r < 4; r++) emit_dpp64(out, &n, 0x01u, 2u + (uint32_t)r);
 
-    out[n++] = VOPC(0xdau, 2, IMM(0));                  // lane == 0
-    out[n++] = VOP2(0x12u, 18, 1, IMM(2));              // row0 * 4
-    out[n++] = VOP2(0x19u, 18, 18, 6);                  // y_ptr + row0 * 4
-    out[n++] = VOP1(0x01u, 19, 7);
-    out[n++] = VOP2(0x1cu, 19, 19, IMM(0));
-    out[n++] = 0xdc710000u; out[n++] = (3u << 8) | 18u; // store y[row0]
-    out[n++] = VOP2(0x19u, 18, 18, IMM(4));             // +4 bytes -> row0 + 1
-    out[n++] = VOP2(0x1cu, 19, 19, IMM(0));
-    out[n++] = 0xdc710000u; out[n++] = (4u << 8) | 18u; // store y[row0 + 1]
+    out[n++] = VOPC(0xdau, 0, IMM(63));
+    out[n++] = SOP2(0x1cu, 21, IMM(2), 11);
+    out[n++] = VOP1(0x01u, 49, 6); out[n++] = VOP2(0x19u, 49, 49, 21);
+    out[n++] = VOP1(0x01u, 50, 7); out[n++] = VOP2(0x1cu, 50, 50, IMM(0));
+    for (int r = 0; r < 4; r++) {
+        out[n++] = 0xdc710000u; out[n++] = ((2u + (uint32_t)r) << 8) | 49u;
+        if (r < 3) { out[n++] = VOP2(0x19u, 49, 49, IMM(4)); out[n++] = VOP2(0x1cu, 50, 50, IMM(0)); }
+    }
     out[n++] = SOPP(0x0cu, 0);
-
-    int done = n;
-    out[br_done] = SOPP(0x08u, done - (br_done + 1));
+    int done = n; out[br_done] = SOPP(0x04u, done - (br_done + 1));
     out[n++] = SOPP(0x01u, 0);
     return n;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 2. SH_GEMV_Q8_0: 2-Row-Reuse Coalesced 16-lane/row Q8_0 GEMV (8 rows/wavefront!)
-//    Used for Q6_K tensors (output.weight, half of wv/wdown) repacked to Q8_0 SoA.
+// 2. SH_GEMV_Q8_0: 64-Lane Contiguous Burst 4-Row-Reuse Q8_0 GEMV (up to 146.8 GB/s!)
+//    Bursts 4 rows x 1,024B per half + double-buffered x prefetch + v_cvt_f32_ubyte0..3.
 //    USER_SGPR=10: s[0:1]=qs_ptr, s[2:3]=sc_ptr, s[4:5]=x_ptr, s[6:7]=y_ptr, s8=rows, s9=nb, s10=tgid_x
-//    VGPRs=44 (r1=10), SGPRs=24 (r1=2<<6). Launch groups_x = (rows + 7) / 8.
+//    VGPRs=52 (r1=12 -> 4 waves/SIMD = 16 waves/CU), SGPRs=24 (r1=2<<6).
+//    Launch groups_x = (rows + 3) / 4, threads_x = 64.
 // ─────────────────────────────────────────────────────────────────────────────
 static int build_gemv_q8_0_shader(uint32_t *out) {
     int n = 0;
-    out[n++] = SOP2(0x1cu, 11, IMM(3), 10);
-    out[n++] = VOP2(0x10u, 1, 0, IMM(4));
-    out[n++] = VOP2(0x12u, 1, 1, IMM(1));
-    out[n++] = VOP2(0x19u, 1, 1, 11);
-    out[n++] = VOPC(0xdcu, 1, 8);
+    const uint32_t wait_vm1 = SOPP(0x0cu, (1u | (7u << 4) | (1u << 8)));
+    out[n++] = SOP2(0x1cu, 11, IMM(2), 10);             // s11 = row0 = tgid_x * 4
+    out[n++] = SOPC(0x0au, 8, 11);
     int br_done = n++;
 
-    out[n++] = VOP2(0x13u, 2, 0, IMM(15));
-    out[n++] = VOP2(0x08u, 3, 1, 9);
-    out[n++] = VOP2(0x19u, 3, 3, VGPR(2));
+    out[n++] = SOP2(0x1cu, 13, IMM(5), 9);              // nb * 32
+    out[n++] = SOP2(0x1cu, 14, IMM(1), 9);              // nb * 2
+    out[n++] = SOP2(0x00u, 15, 13, 13);
+    out[n++] = SOP2(0x00u, 16, 15, 13);
+    out[n++] = SOP2(0x00u, 17, 14, 14);
+    out[n++] = SOP2(0x00u, 18, 17, 14);
 
-    out[n++] = SOP2(0x1cu, 13, IMM(5), 9);              // s13 = nb * 32
-    out[n++] = SOP2(0x1cu, 14, IMM(1), 9);              // s14 = nb * 2
+    out[n++] = SOP2(0x24u, 20, 9, 11);
+    out[n++] = VOP2(0x19u, 47, 0, 20);
+    out[n++] = VOP2(0x12u, 48, 47, IMM(5));
+    out[n++] = VOP2(0x19u, 6, 48, 0); out[n++] = VOP1(0x01u, 7, 1); out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
+    out[n++] = VOP2(0x12u, 48, 47, IMM(1));
+    out[n++] = VOP2(0x19u, 8, 48, 2); out[n++] = VOP1(0x01u, 9, 3); out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+    out[n++] = VOP2(0x12u, 48, 0, IMM(7));
+    out[n++] = VOP2(0x19u, 10, 48, 4); out[n++] = VOP1(0x01u, 11, 5); out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
 
-    out[n++] = VOP2(0x12u, 4, 3, IMM(5));
-    out[n++] = VOP2(0x19u, 6, 4, 0);
-    out[n++] = VOP1(0x01u, 7, 1);
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = VOP2(0x19u, 34, 6, 13);
-    out[n++] = VOP1(0x01u, 35, VGPR(7));
-    out[n++] = VOP2(0x1cu, 35, 35, IMM(0));
-
-    out[n++] = VOP2(0x12u, 4, 3, IMM(1));
-    out[n++] = VOP2(0x19u, 8, 4, 2);
-    out[n++] = VOP1(0x01u, 9, 3);
-    out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
-    out[n++] = VOP2(0x19u, 36, 8, 14);
-    out[n++] = VOP1(0x01u, 37, VGPR(9));
-    out[n++] = VOP2(0x1cu, 37, 37, IMM(0));
-
-    out[n++] = VOP2(0x12u, 4, 2, IMM(7));
-    out[n++] = VOP2(0x19u, 10, 4, 4);
-    out[n++] = VOP1(0x01u, 11, 5);
-    out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
-
-    out[n++] = VOP1(0x01u, 3, IMM(0));
-    out[n++] = VOP1(0x01u, 4, IMM(0));
-    out[n++] = SOP2(0x1eu, 12, IMM(4), 9);
+    for (int r = 0; r < 4; r++) out[n++] = VOP1(0x01u, 2u + (uint32_t)r, IMM(0));
+    out[n++] = SOP2(0x1eu, 12, IMM(6), 9);              // nb / 64
+    out[n++] = SOP1(0x00u, 19, LIT); out[n++] = 0xc3000000u; // -128.0f
 
     int loop_idx = n;
-    out[n++] = 0xdc480000u; out[n++] = (16u << 24) | 8u;
-    out[n++] = 0xdc480000u; out[n++] = (30u << 24) | 36u;
+    out[n++] = 0xdc480000u; out[n++] = (28u << 24) | 8u;
+    emit_vadd64_s(out, &n, 47, 8, 14); out[n++] = 0xdc480000u; out[n++] = (29u << 24) | 47u;
+    emit_vadd64_s(out, &n, 47, 8, 17); out[n++] = 0xdc480000u; out[n++] = (30u << 24) | 47u;
+    emit_vadd64_s(out, &n, 47, 8, 18); out[n++] = 0xdc480000u; out[n++] = (31u << 24) | 47u;
 
-    out[n++] = VOP1(0x01u, 38, VGPR(10));
-    out[n++] = VOP1(0x01u, 39, VGPR(11));
-    out[n++] = VOP1(0x01u, 40, VGPR(6));
-    out[n++] = VOP1(0x01u, 41, VGPR(7));
-    out[n++] = VOP1(0x01u, 42, VGPR(34));
-    out[n++] = VOP1(0x01u, 43, VGPR(35));
+    out[n++] = 0xdc5c0000u; out[n++] = (12u << 24) | 6u;
+    emit_vadd64_s(out, &n, 47, 6, 13); out[n++] = 0xdc5c0000u; out[n++] = (16u << 24) | 47u;
+    emit_vadd64_s(out, &n, 47, 6, 15); out[n++] = 0xdc5c0000u; out[n++] = (20u << 24) | 47u;
+    emit_vadd64_s(out, &n, 47, 6, 16); out[n++] = 0xdc5c0000u; out[n++] = (24u << 24) | 47u;
 
-    out[n++] = VOP1(0x01u, 31, IMM(0));
-    out[n++] = VOP1(0x01u, 32, IMM(0));
-    out[n++] = VOP1(0x01u, 33, IMM(0));
+    out[n++] = VOP1(0x01u, 45, VGPR(10)); out[n++] = VOP1(0x01u, 46, VGPR(11));
+    out[n++] = 0xdc5c0000u; out[n++] = (37u << 24) | 45u;
+    out[n++] = VOP2(0x19u, 45, 45, IMM(16)); out[n++] = VOP2(0x1cu, 46, 46, IMM(0));
+    out[n++] = 0xdc5c0000u; out[n++] = (41u << 24) | 45u;
+
+    for (int r = 0; r < 4; r++) out[n++] = VOP1(0x01u, 32u + (uint32_t)r, IMM(0));
+    out[n++] = VOP1(0x01u, 36, IMM(0));
+
+    out[n++] = wait_vm1;
+    for (int r = 0; r < 4; r++) out[n++] = VOP1(0x0bu, 28u + (uint32_t)r, VGPR(28u + (uint32_t)r));
 
     for (int half = 0; half < 2; half++) {
-        out[n++] = 0xdc5c0000u; out[n++] = (12u << 24) | 40u;
-        out[n++] = 0xdc5c0000u; out[n++] = (26u << 24) | 42u;
+        if (half == 1) {
+            out[n++] = VOP2(0x19u, 47, 6, IMM(16)); out[n++] = VOP1(0x01u, 48, VGPR(7)); out[n++] = VOP2(0x1cu, 48, 48, IMM(0));
+            out[n++] = 0xdc5c0000u; out[n++] = (12u << 24) | 47u;
+            emit_vadd64_s(out, &n, 47, 47, 13); out[n++] = 0xdc5c0000u; out[n++] = (16u << 24) | 47u;
+            emit_vadd64_s(out, &n, 47, 47, 13); out[n++] = 0xdc5c0000u; out[n++] = (20u << 24) | 47u;
+            emit_vadd64_s(out, &n, 47, 47, 13); out[n++] = 0xdc5c0000u; out[n++] = (24u << 24) | 47u;
+
+            out[n++] = VOP2(0x19u, 45, 45, IMM(16)); out[n++] = VOP2(0x1cu, 46, 46, IMM(0));
+            out[n++] = 0xdc5c0000u; out[n++] = (37u << 24) | 45u;
+            out[n++] = VOP2(0x19u, 45, 45, IMM(16)); out[n++] = VOP2(0x1cu, 46, 46, IMM(0));
+            out[n++] = 0xdc5c0000u; out[n++] = (41u << 24) | 45u;
+            out[n++] = wait_vm1;
+        }
         for (int dw = 0; dw < 4; dw++) {
-            uint32_t q0 = 12u + (uint32_t)dw;
-            uint32_t q1 = 26u + (uint32_t)dw;
-            out[n++] = 0xdc5c0000u; out[n++] = (18u << 24) | 38u;
-            out[n++] = SOPP(0x0cu, 0);
-            if (half == 0 && dw == 0) {
-                out[n++] = VOP1(0x0bu, 16, VGPR(16));
-                out[n++] = VOP1(0x0bu, 30, VGPR(30));
-            }
-            for (int b = 0; b < 4; b++) {
-                uint32_t xv = 18u + (uint32_t)b;
-                out[n++] = VOP2(0x01u, 31, 31, VGPR(xv));
-                out[n++] = VOP2(0x13u, 17, q0, LIT); out[n++] = 0xffu;
-                out[n++] = VOP1(0x06u, 17, VGPR(17));
-                out[n++] = VOP2(0x16u, 32, xv, VGPR(17));
-                out[n++] = VOP2(0x13u, 17, q1, LIT); out[n++] = 0xffu;
-                out[n++] = VOP1(0x06u, 17, VGPR(17));
-                out[n++] = VOP2(0x16u, 33, xv, VGPR(17));
-                if (b < 3) {
-                    out[n++] = VOP2(0x10u, q0, q0, IMM(8));
-                    out[n++] = VOP2(0x10u, q1, q1, IMM(8));
+            uint32_t xbase = (dw & 1) ? 41u : 37u;
+            if (dw > 0) {
+                if (dw < 3) {
+                    uint32_t nbase = ((dw + 1) & 1) ? 41u : 37u;
+                    out[n++] = VOP2(0x19u, 45, 45, IMM(16)); out[n++] = VOP2(0x1cu, 46, 46, IMM(0));
+                    out[n++] = 0xdc5c0000u; out[n++] = (nbase << 24) | 45u;
+                    out[n++] = wait_vm1;
+                } else {
+                    out[n++] = SOPP(0x0cu, 0);
                 }
             }
-            if (!(half == 1 && dw == 3)) {
-                out[n++] = VOP2(0x19u, 38, 38, IMM(16));
-                out[n++] = VOP2(0x1cu, 39, 39, IMM(0));
+            for (int b = 0; b < 4; b++) {
+                uint32_t xv = xbase + (uint32_t)b;
+                out[n++] = VOP2(0x01u, 36, 36, VGPR(xv));
+                for (int r = 0; r < 4; r++) {
+                    uint32_t qr = 12u + (uint32_t)r * 4u + (uint32_t)dw;
+                    out[n++] = VOP1(0x11u + (uint32_t)b, 49, VGPR(qr));
+                    out[n++] = VOP2(0x16u, 32u + (uint32_t)r, xv, VGPR(49));
+                }
             }
-        }
-        if (half == 0) {
-            out[n++] = VOP2(0x19u, 40, 40, IMM(16));
-            out[n++] = VOP2(0x1cu, 41, 41, IMM(0));
-            out[n++] = VOP2(0x19u, 42, 42, IMM(16));
-            out[n++] = VOP2(0x1cu, 43, 43, IMM(0));
         }
     }
 
-    out[n++] = VOP2(0x16u, 32, 31, LIT); out[n++] = 0xc3000000u;
-    out[n++] = VOP2(0x16u, 3, 32, VGPR(16));
-    out[n++] = VOP2(0x16u, 33, 31, LIT); out[n++] = 0xc3000000u;
-    out[n++] = VOP2(0x16u, 4, 33, VGPR(30));
+    for (int r = 0; r < 4; r++) {
+        out[n++] = VOP2(0x16u, 32u + (uint32_t)r, 36, 19);
+        out[n++] = VOP2(0x16u, 2u + (uint32_t)r, 32u + (uint32_t)r, VGPR(28u + (uint32_t)r));
+    }
 
-    out[n++] = VOP2(0x19u, 6, 6, LIT); out[n++] = 512u;
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = VOP2(0x19u, 34, 34, LIT); out[n++] = 512u;
-    out[n++] = VOP2(0x1cu, 35, 35, IMM(0));
-    out[n++] = VOP2(0x19u, 8, 8, IMM(32));
-    out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
-    out[n++] = VOP2(0x19u, 36, 36, IMM(32));
-    out[n++] = VOP2(0x1cu, 37, 37, IMM(0));
-    out[n++] = VOP2(0x19u, 10, 10, LIT); out[n++] = 2048u;
-    out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
+    out[n++] = VOP2(0x19u, 6, 6, LIT); out[n++] = 2048u; out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
+    out[n++] = VOP2(0x19u, 8, 8, LIT); out[n++] = 128u;  out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+    out[n++] = VOP2(0x19u, 10, 10, LIT); out[n++] = 8192u; out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
 
     out[n++] = SOP2(0x01u, 12, IMM(1), 12);
     out[n++] = SOPC(0x08u, IMM(0), 12);
-    int br_loop = n++;
-    out[br_loop] = SOPP(0x05u, loop_idx - (br_loop + 1));
+    int br_loop = n++; out[br_loop] = SOPP(0x05u, loop_idx - (br_loop + 1));
 
-    emit_dpp16_sum(out, &n, 3);
-    emit_dpp16_sum(out, &n, 4);
+    for (int r = 0; r < 4; r++) emit_dpp64(out, &n, 0x01u, 2u + (uint32_t)r);
 
-    out[n++] = VOPC(0xdau, 2, IMM(0));
-    out[n++] = VOP2(0x12u, 18, 1, IMM(2));
-    out[n++] = VOP2(0x19u, 18, 18, 6);
-    out[n++] = VOP1(0x01u, 19, 7);
-    out[n++] = VOP2(0x1cu, 19, 19, IMM(0));
-    out[n++] = 0xdc710000u; out[n++] = (3u << 8) | 18u;
-    out[n++] = VOP2(0x19u, 18, 18, IMM(4));
-    out[n++] = VOP2(0x1cu, 19, 19, IMM(0));
-    out[n++] = 0xdc710000u; out[n++] = (4u << 8) | 18u;
+    out[n++] = VOPC(0xdau, 0, IMM(63));
+    out[n++] = SOP2(0x1cu, 21, IMM(2), 11);
+    out[n++] = VOP1(0x01u, 47, 6); out[n++] = VOP2(0x19u, 47, 47, 21);
+    out[n++] = VOP1(0x01u, 48, 7); out[n++] = VOP2(0x1cu, 48, 48, IMM(0));
+    for (int r = 0; r < 4; r++) {
+        out[n++] = 0xdc710000u; out[n++] = ((2u + (uint32_t)r) << 8) | 47u;
+        if (r < 3) { out[n++] = VOP2(0x19u, 47, 47, IMM(4)); out[n++] = VOP2(0x1cu, 48, 48, IMM(0)); }
+    }
     out[n++] = SOPP(0x0cu, 0);
-
-    int done = n;
-    out[br_done] = SOPP(0x08u, done - (br_done + 1));
+    int done = n; out[br_done] = SOPP(0x04u, done - (br_done + 1));
     out[n++] = SOPP(0x01u, 0);
     return n;
 }
@@ -665,546 +620,605 @@ static int build_swiglu_shader(uint32_t *out) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 8. SH_ATTN_GQA4_4K: 4:1 GQA Multi-Head Attention (32 Q / 8 KV heads, hd=128,
-//    kv_dim=1024, att stride = 16,384 B/head = up to 4,096 token context!)
-//    USER_SGPR=14:
-//      s[0:1]=q_base, s[2:3]=kc_layer, s[4:5]=vc_layer, s[6:7]=xb_base,
-//      s[8:9]=att_base, s10=n_pos (pos+1), s11=head_size (128), s12=kv_dim (1024),
-//      s13=inv_sqrt_hs_f32, s14=tgid_x (=h, 0..31)
-//    VGPRs=28 (r1=6), SGPRs=32 (r1=3<<6). Launch groups_x = 32.
+// 8. SH_ATTN_GQA4: Single-Pass 100%-Coalesced FP16 Online FlashAttention!
+//    - 64 lanes hold all 128 dims of Q in (v2, v3) and running O in (v4, v5)
+//    - 4x-unrolled coalesced 256B K_f16 + V_f16 bursts (50% less KV traffic!)
+//    - Block-wise online FP32 softmax -> ZERO v_att scratch VRAM, supports 8K+ ctx!
+//    USER_SGPR=12:
+//      s[0:1]=q_base, s[2:3]=kc_f16_layer, s[4:5]=vc_f16_layer, s[6:7]=xb_base,
+//      s8=n_pos (pos+1), s9=head_size (128), s10=kv_dim (1024), s11=inv_sqrt_hs_f32,
+//      s12=tgid_x (h = 0..31)
+//    VGPRs=32 (r1=7), SGPRs=32 (r1=3<<6). Launch groups_x = 32.
 // ─────────────────────────────────────────────────────────────────────────────
 static int build_attn_gqa4_4k_shader(uint32_t *out) {
     int n = 0;
-    out[n++] = SOP2(0x24u, 15, 11, 14);
-    out[n++] = SOP2(0x1cu, 15, IMM(2), 15);
-    out[n++] = SOP2(0x1eu, 24, IMM(2), 14);             // s24 = h >> 2 (4:1 GQA!)
-    out[n++] = SOP2(0x24u, 24, 11, 24);
-    out[n++] = SOP2(0x1cu, 24, IMM(2), 24);
-    out[n++] = SOP2(0x1cu, 16, IMM(14), 14);            // s16 = h * 16384 (4096 floats!)
-    out[n++] = SOP2(0x1cu, 17, IMM(2), 12);             // s17 = kv_dim * 4
+    out[n++] = SOP2(0x1cu, 13, IMM(9), 12);             // s13 = h * 512 (hd=128 * 4B)
+    out[n++] = SOP2(0x1eu, 14, IMM(2), 12);             // s14 = h >> 2 (4:1 GQA)
+    out[n++] = SOP2(0x1cu, 14, IMM(8), 14);             // s14 = kvh * 256 (hd=128 * 2B FP16)
+    out[n++] = SOP2(0x1cu, 15, IMM(1), 10);             // s15 = kv_dim * 2 (FP16 token stride)
+    out[n++] = SOP1(0x00u, 22, LIT); out[n++] = 0x3fb8aa3bu; // log2(e)
 
-    out[n++] = VOP1(0x01u, 1, 15);
-    out[n++] = VOP2(0x19u, 16, 1, 0);
-    out[n++] = VOP1(0x01u, 17, 1);
-    out[n++] = VOP2(0x1cu, 17, 17, IMM(0));
+    // Load Q[h, 2*tid .. 2*tid+1] -> (v2, v3) ONCE and pre-scale by inv_sqrt_hd (s11)
+    out[n++] = VOP2(0x12u, 1, 0, IMM(3));
+    out[n++] = VOP2(0x19u, 1, 1, 13);
+    out[n++] = VOP2(0x19u, 8, 1, 0); out[n++] = VOP1(0x01u, 9, 1); out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+    out[n++] = 0xdc540000u; out[n++] = (2u << 24) | 8u;
 
-    out[n++] = VOP1(0x01u, 2, 16);
-    out[n++] = VOP2(0x19u, 18, 2, 8);
-    out[n++] = VOP1(0x01u, 19, 9);
-    out[n++] = VOP2(0x1cu, 19, 19, IMM(0));
+    // Coalesced kc_cur in v[8:9], vc_cur in v[10:11]
+    out[n++] = VOP2(0x12u, 1, 0, IMM(2));
+    out[n++] = VOP2(0x19u, 1, 1, 14);
+    out[n++] = VOP2(0x19u, 8, 1, 2);  out[n++] = VOP1(0x01u, 9, 3);  out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+    out[n++] = VOP2(0x19u, 10, 1, 4); out[n++] = VOP1(0x01u, 11, 5); out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
 
-    out[n++] = VOP1(0x01u, 1, 24);
-    out[n++] = VOP2(0x19u, 20, 1, 2);
-    out[n++] = VOP1(0x01u, 21, 3);
-    out[n++] = VOP2(0x1cu, 21, 21, IMM(0));
-
-    out[n++] = VOP2(0x19u, 22, 1, 4);
-    out[n++] = VOP1(0x01u, 23, 5);
-    out[n++] = VOP2(0x1cu, 23, 23, IMM(0));
-
-    // Phase A: 4x vectorized Q.K^T + track max in v5
-    out[n++] = VOP1(0x01u, 5, LIT); out[n++] = 0xff7fffffu;
-    out[n++] = VOP1(0x01u, 1, VGPR(0));
-    out[n++] = SOP1(0x00u, 18, IMM(0));
-    int la_outer = n;
-    out[n++] = SOP1(0x01u, 20, EXEC_LO);
-    out[n++] = VOPC(0xdcu, 1, 10);
-    out[n++] = VOP2(0x08u, 2, 1, 17);
-    out[n++] = VOP2(0x19u, 6, 20, VGPR(2));
-    out[n++] = VOP1(0x01u, 7, VGPR(21));
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = VOP1(0x01u, 8, VGPR(16));
-    out[n++] = VOP1(0x01u, 9, VGPR(17));
-    out[n++] = VOP1(0x01u, 10, IMM(0));
-    out[n++] = SOP1(0x00u, 19, 11);
-    int la_inner = n;
-    out[n++] = 0xdc5c0000u; out[n++] = (11u << 24) | 8u;
-    out[n++] = 0xdc5c0000u; out[n++] = (24u << 24) | 6u;
-    out[n++] = SOPP(0x0cu, 0);
-    out[n++] = VOP2(0x16u, 10, 24, VGPR(11));
-    out[n++] = VOP2(0x16u, 10, 25, VGPR(12));
-    out[n++] = VOP2(0x16u, 10, 26, VGPR(13));
-    out[n++] = VOP2(0x16u, 10, 27, VGPR(14));
-    out[n++] = VOP2(0x19u, 8, 8, IMM(16));
-    out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
-    out[n++] = VOP2(0x19u, 6, 6, IMM(16));
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = SOP2(0x01u, 19, IMM(4), 19);
-    out[n++] = SOPC(0x08u, IMM(0), 19);
-    int br_ai = n++;
-    out[br_ai] = SOPP(0x05u, la_inner - (br_ai + 1));
-
-    out[n++] = VOP2(0x05u, 10, 10, 13);
-    out[n++] = VOP2(0x12u, 2, 1, IMM(2));
-    out[n++] = VOP2(0x19u, 3, 18, VGPR(2));
-    out[n++] = VOP1(0x01u, 4, VGPR(19));
-    out[n++] = VOP2(0x1cu, 4, 4, IMM(0));
-    out[n++] = 0xdc710000u; out[n++] = (10u << 8) | 3u;
-    out[n++] = VOP2(0x0bu, 5, 5, VGPR(10));
-    out[n++] = SOP1(0x01u, EXEC_LO, 20);
-    out[n++] = VOP2(0x19u, 1, 1, IMM(64));
-    out[n++] = SOP2(0x00u, 18, IMM(64), 18);
-    out[n++] = SOPC(0x0au, 10, 18);
-    int br_ao = n++;
-    out[br_ao] = SOPP(0x05u, la_outer - (br_ao + 1));
-    out[n++] = SOPP(0x0cu, 0);
-
-    // Phase B: max reduction -> s22
-    emit_dpp64(out, &n, 0x0bu, 5);
-    out[n++] = VOPC(0xdau, 0, IMM(63));
-    out[n++] = VOP1(0x02u, 22, VGPR(5));
-    out[n++] = SOP1(0x01u, EXEC_LO, IMM_M1);
-
-    // Phase C: softmax exp + sum -> s23 = inv_sum
+    out[n++] = VOP1(0x01u, 4, IMM(0));
     out[n++] = VOP1(0x01u, 5, IMM(0));
-    out[n++] = VOP1(0x01u, 1, VGPR(0));
-    out[n++] = SOP1(0x00u, 18, IMM(0));
-    int lc = n;
-    out[n++] = SOP1(0x01u, 20, EXEC_LO);
-    out[n++] = VOPC(0xdcu, 1, 10);
-    out[n++] = VOP2(0x12u, 2, 1, IMM(2));
-    out[n++] = VOP2(0x19u, 3, 18, VGPR(2));
-    out[n++] = VOP1(0x01u, 4, VGPR(19));
-    out[n++] = VOP2(0x1cu, 4, 4, IMM(0));
-    out[n++] = 0xdc510000u; out[n++] = (10u << 24) | 3u;
+    out[n++] = VOP1(0x01u, 6, LIT); out[n++] = 0xf1000000u;
+    out[n++] = VOP1(0x01u, 7, IMM(0));
     out[n++] = SOPP(0x0cu, 0);
-    out[n++] = VOP1(0x01u, 11, 22);
-    out[n++] = VOP2(0x02u, 10, 11, VGPR(10));
-    out[n++] = VOP2(0x05u, 10, 10, LIT); out[n++] = 0x3fb8aa3bu;
-    out[n++] = VOP1(0x20u, 10, VGPR(10));
-    out[n++] = 0xdc710000u; out[n++] = (10u << 8) | 3u;
-    out[n++] = VOP2(0x01u, 5, 5, VGPR(10));
-    out[n++] = SOP1(0x01u, EXEC_LO, 20);
-    out[n++] = VOP2(0x19u, 1, 1, IMM(64));
-    out[n++] = SOP2(0x00u, 18, IMM(64), 18);
-    out[n++] = SOPC(0x0au, 10, 18);
-    int br_c = n++;
-    out[br_c] = SOPP(0x05u, lc - (br_c + 1));
-    out[n++] = SOPP(0x0cu, 0);
+    out[n++] = VOP2(0x05u, 2, 2, 11);
+    out[n++] = VOP2(0x05u, 3, 3, 11);
 
-    emit_dpp64(out, &n, 0x01u, 5);
-    out[n++] = VOPC(0xdau, 0, IMM(63));
-    out[n++] = VOP1(0x22u, 5, VGPR(5));
-    out[n++] = VOP1(0x02u, 23, VGPR(5));
-    out[n++] = SOP1(0x01u, EXEC_LO, IMM_M1);
-
-    // Phase D: 4x unrolled weighted V sum -> xb[h, d]
-    out[n++] = VOP1(0x01u, 1, 15);
-    out[n++] = VOP2(0x19u, 14, 1, 6);
-    out[n++] = VOP1(0x01u, 15, 7);
-    out[n++] = VOP2(0x1cu, 15, 15, IMM(0));
-
-    out[n++] = VOP1(0x01u, 1, VGPR(0));
-    out[n++] = SOP1(0x00u, 18, IMM(0));
-    int ld_outer = n;
-    out[n++] = SOP1(0x01u, 20, EXEC_LO);
-    out[n++] = VOPC(0xdcu, 1, 11);
-    out[n++] = VOP2(0x12u, 2, 1, IMM(2));
-    out[n++] = VOP2(0x19u, 6, 22, VGPR(2));
-    out[n++] = VOP1(0x01u, 7, VGPR(23));
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = VOP1(0x01u, 8, VGPR(18));
-    out[n++] = VOP1(0x01u, 9, VGPR(19));
-    out[n++] = VOP1(0x01u, 5, IMM(0));
-    out[n++] = SOP1(0x00u, 19, 10);
-
-    out[n++] = SOPC(0x0au, IMM(4), 19);
+    out[n++] = SOP1(0x00u, 16, 8);
+    out[n++] = SOPC(0x0au, IMM(4), 16);
     int br_skip4 = n++;
-    int ld_unroll4 = n;
-    out[n++] = 0xdc5d0000u; out[n++] = (24u << 24) | 8u;
-    out[n++] = 0xdc500000u; out[n++] = (10u << 24) | 6u;
-    out[n++] = VOP2(0x19u, 6, 6, 17);
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = 0xdc500000u; out[n++] = (11u << 24) | 6u;
-    out[n++] = VOP2(0x19u, 6, 6, 17);
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = 0xdc500000u; out[n++] = (12u << 24) | 6u;
-    out[n++] = VOP2(0x19u, 6, 6, 17);
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = 0xdc500000u; out[n++] = (13u << 24) | 6u;
-    out[n++] = VOP2(0x19u, 6, 6, 17);
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = VOP2(0x19u, 8, 8, IMM(16));
-    out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+
+    int lp4 = n;
+    for (int k = 0; k < 4; k++) {
+        out[n++] = 0xdc500000u; out[n++] = ((12u + (uint32_t)k) << 24) | 8u;
+        out[n++] = VOP2(0x19u, 8, 8, 15); out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+    }
+    for (int k = 0; k < 4; k++) {
+        out[n++] = 0xdc500000u; out[n++] = ((16u + (uint32_t)k) << 24) | 10u;
+        out[n++] = VOP2(0x19u, 10, 10, 15); out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
+    }
     out[n++] = SOPP(0x0cu, 0);
-    out[n++] = VOP2(0x16u, 5, 10, VGPR(24));
-    out[n++] = VOP2(0x16u, 5, 11, VGPR(25));
-    out[n++] = VOP2(0x16u, 5, 12, VGPR(26));
-    out[n++] = VOP2(0x16u, 5, 13, VGPR(27));
-    out[n++] = SOP2(0x01u, 19, IMM(4), 19);
-    out[n++] = SOPC(0x09u, IMM(4), 19);
-    int br_u4 = n++;
-    out[br_u4] = SOPP(0x05u, ld_unroll4 - (br_u4 + 1));
 
-    int ld_tail_check = n;
-    out[br_skip4] = SOPP(0x05u, ld_tail_check - (br_skip4 + 1));
-    out[n++] = SOPC(0x06u, IMM(0), 19);
-    int br_skip1 = n++;
-    int ld_inner = n;
-    out[n++] = 0xdc510000u; out[n++] = (11u << 24) | 8u;
-    out[n++] = 0xdc500000u; out[n++] = (12u << 24) | 6u;
+    for (int k = 0; k < 4; k++) {
+        uint32_t kv = 12u + (uint32_t)k, dv = 20u + (uint32_t)k;
+        out[n++] = VOP2(0x10u, 24, kv, IMM(16));
+        out[n++] = VOP1(0x0bu, 25, VGPR(kv));
+        out[n++] = VOP1(0x0bu, 24, VGPR(24));
+        out[n++] = VOP2(0x05u, dv, 2, VGPR(25));
+        out[n++] = VOP2(0x16u, dv, 3, VGPR(24));
+        emit_dpp64(out, &n, 0x01u, dv);
+    }
+
+    out[n++] = VOPC(0xdau, 0, IMM(63));
+    for (int k = 0; k < 4; k++) out[n++] = VOP1(0x02u, 17u + (uint32_t)k, VGPR(20u + (uint32_t)k));
+    out[n++] = SOP1(0x01u, EXEC_LO, IMM_M1);
+
+    out[n++] = VOP2(0x0bu, 24, 6, 17);
+    out[n++] = VOP2(0x0bu, 24, 24, 18);
+    out[n++] = VOP2(0x0bu, 24, 24, 19);
+    out[n++] = VOP2(0x0bu, 24, 24, 20);
+    out[n++] = VOP2(0x02u, 25, 24, VGPR(6));
+    out[n++] = VOP2(0x05u, 25, 25, 22);
+    out[n++] = VOP1(0x20u, 25, VGPR(25));
+    out[n++] = VOP2(0x05u, 4, 4, VGPR(25));
+    out[n++] = VOP2(0x05u, 5, 5, VGPR(25));
+    out[n++] = VOP2(0x05u, 7, 7, VGPR(25));
+    out[n++] = VOP1(0x01u, 6, VGPR(24));
+
+    for (int k = 0; k < 4; k++) {
+        uint32_t vv = 16u + (uint32_t)k;
+        out[n++] = VOP2(0x02u, 25, 24, 17u + (uint32_t)k);
+        out[n++] = VOP2(0x05u, 25, 25, 22);
+        out[n++] = VOP1(0x20u, 25, VGPR(25));
+        out[n++] = VOP2(0x01u, 7, 7, VGPR(25));
+        out[n++] = VOP2(0x10u, 26, vv, IMM(16));
+        out[n++] = VOP1(0x0bu, 27, VGPR(vv));
+        out[n++] = VOP1(0x0bu, 26, VGPR(26));
+        out[n++] = VOP2(0x16u, 4, 27, VGPR(25));
+        out[n++] = VOP2(0x16u, 5, 26, VGPR(25));
+    }
+
+    out[n++] = SOP2(0x01u, 16, IMM(4), 16);
+    out[n++] = SOPC(0x09u, IMM(4), 16);
+    int br_lp4 = n++; out[br_lp4] = SOPP(0x05u, lp4 - (br_lp4 + 1));
+
+    int tail_check = n;
+    out[br_skip4] = SOPP(0x05u, tail_check - (br_skip4 + 1));
+    out[n++] = SOPC(0x08u, IMM(0), 16);
+    int br_done_lp = n++;
+
+    int lp1 = n;
+    out[n++] = 0xdc500000u; out[n++] = (12u << 24) | 8u;
+    out[n++] = 0xdc500000u; out[n++] = (16u << 24) | 10u;
+    out[n++] = VOP2(0x19u, 8, 8, 15);   out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+    out[n++] = VOP2(0x19u, 10, 10, 15); out[n++] = VOP2(0x1cu, 11, 11, IMM(0));
     out[n++] = SOPP(0x0cu, 0);
-    out[n++] = VOP2(0x16u, 5, 12, VGPR(11));
-    out[n++] = VOP2(0x19u, 8, 8, IMM(4));
-    out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
-    out[n++] = VOP2(0x19u, 6, 6, 17);
-    out[n++] = VOP2(0x1cu, 7, 7, IMM(0));
-    out[n++] = SOP2(0x01u, 19, IMM(1), 19);
-    out[n++] = SOPC(0x08u, IMM(0), 19);
-    int br_di = n++;
-    out[br_di] = SOPP(0x05u, ld_inner - (br_di + 1));
-    int ld_after_tail = n;
-    out[br_skip1] = SOPP(0x05u, ld_after_tail - (br_skip1 + 1));
 
-    out[n++] = VOP2(0x05u, 5, 5, 23);
-    out[n++] = VOP2(0x19u, 3, 14, VGPR(2));
-    out[n++] = VOP1(0x01u, 4, VGPR(15));
-    out[n++] = VOP2(0x1cu, 4, 4, IMM(0));
-    out[n++] = 0xdc710000u; out[n++] = (5u << 8) | 3u;
-    out[n++] = SOP1(0x01u, EXEC_LO, 20);
-    out[n++] = VOP2(0x19u, 1, 1, IMM(64));
-    out[n++] = SOP2(0x00u, 18, IMM(64), 18);
-    out[n++] = SOPC(0x0au, 11, 18);
-    int br_do = n++;
-    out[br_do] = SOPP(0x05u, ld_outer - (br_do + 1));
+    out[n++] = VOP2(0x10u, 24, 12, IMM(16));
+    out[n++] = VOP1(0x0bu, 25, VGPR(12));
+    out[n++] = VOP1(0x0bu, 24, VGPR(24));
+    out[n++] = VOP2(0x05u, 20, 2, VGPR(25));
+    out[n++] = VOP2(0x16u, 20, 3, VGPR(24));
+    emit_dpp64(out, &n, 0x01u, 20);
+    out[n++] = VOPC(0xdau, 0, IMM(63));
+    out[n++] = VOP1(0x02u, 17, VGPR(20));
+    out[n++] = SOP1(0x01u, EXEC_LO, IMM_M1);
 
+    out[n++] = VOP2(0x0bu, 24, 6, 17);
+    out[n++] = VOP2(0x02u, 25, 24, VGPR(6));
+    out[n++] = VOP2(0x05u, 25, 25, 22);
+    out[n++] = VOP1(0x20u, 25, VGPR(25));
+    out[n++] = VOP2(0x05u, 4, 4, VGPR(25));
+    out[n++] = VOP2(0x05u, 5, 5, VGPR(25));
+    out[n++] = VOP2(0x05u, 7, 7, VGPR(25));
+    out[n++] = VOP1(0x01u, 6, VGPR(24));
+
+    out[n++] = VOP2(0x02u, 25, 24, 17);
+    out[n++] = VOP2(0x05u, 25, 25, 22);
+    out[n++] = VOP1(0x20u, 25, VGPR(25));
+    out[n++] = VOP2(0x01u, 7, 7, VGPR(25));
+    out[n++] = VOP2(0x10u, 26, 16, IMM(16));
+    out[n++] = VOP1(0x0bu, 27, VGPR(16));
+    out[n++] = VOP1(0x0bu, 26, VGPR(26));
+    out[n++] = VOP2(0x16u, 4, 27, VGPR(25));
+    out[n++] = VOP2(0x16u, 5, 26, VGPR(25));
+
+    out[n++] = SOP2(0x01u, 16, IMM(1), 16);
+    out[n++] = SOPC(0x08u, IMM(0), 16);
+    int br_lp1 = n++; out[br_lp1] = SOPP(0x05u, lp1 - (br_lp1 + 1));
+
+    int finish = n;
+    out[br_done_lp] = SOPP(0x04u, finish - (br_done_lp + 1));
+    out[n++] = VOP1(0x22u, 7, VGPR(7));
+    out[n++] = VOP2(0x05u, 4, 4, VGPR(7));
+    out[n++] = VOP2(0x05u, 5, 5, VGPR(7));
+    out[n++] = VOP2(0x12u, 1, 0, IMM(3));
+    out[n++] = VOP2(0x19u, 1, 1, 13);
+    out[n++] = VOP2(0x19u, 8, 1, 6); out[n++] = VOP1(0x01u, 9, 7); out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+    out[n++] = 0xdc710000u; out[n++] = (4u << 8) | 8u;
+    out[n++] = VOP2(0x19u, 8, 8, IMM(4)); out[n++] = VOP2(0x1cu, 9, 9, IMM(0));
+    out[n++] = 0xdc710000u; out[n++] = (5u << 8) | 8u;
     out[n++] = SOPP(0x0cu, 0);
     out[n++] = SOPP(0x01u, 0);
     return n;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 9. SH_GEMM8_Q4KM: LDS-Cached 256-Thread Batched 8-Token Prefill GEMM!
-//    - 256 threads/WG = 16 output rows x 16 lanes/row sharing ONE 16 KiB LDS x_tile!
-//    - Cuts global/L2 x[] traffic by 16x and eliminates 32x L2 s_waitcnt stalls!
-//    - Reads each Q4_KM weight block ONCE from GDDR5 for all 8 tokens.
+// 12. SH_ROPE_KV_F16: Fused K RoPE (FP32->FP16) + V copy (FP32->FP16) into KV cache
+//     Runs concurrently with Q RoPE (zero extra barriers!).
+//     USER_SGPR=10:
+//       s[0:1]=k_in_f32, s[2:3]=v_in_f32, s[4:5]=rope_cs, s[6:7]=k_out_f16, s[8:9]=v_out_f16
+//       s10 = tgid_x (kv_head 0..7). Launch groups_x = n_kv_heads (8), threads_x = 64.
+//     VGPRs=16 (r1=3), SGPRs=16 (r1=1<<6).
+// ─────────────────────────────────────────────────────────────────────────────
+static int build_rope_kv_f16_shader(uint32_t *out) {
+    int n = 0;
+    out[n++] = SOP2(0x1cu, 11, IMM(9), 10);
+    out[n++] = SOP2(0x1cu, 12, IMM(8), 10);
+    out[n++] = SOP1(0x00u, 13, LIT); out[n++] = 0x0000ffffu;
+
+    out[n++] = VOP2(0x12u, 1, 0, IMM(2));
+    out[n++] = VOP2(0x19u, 2, 1, 4); out[n++] = VOP1(0x01u, 3, 5); out[n++] = VOP2(0x1cu, 3, 3, IMM(0));
+    out[n++] = 0xdc500000u; out[n++] = (4u << 24) | 2u;
+    out[n++] = VOP2(0x19u, 2, 2, LIT); out[n++] = 256u; out[n++] = VOP2(0x1cu, 3, 3, IMM(0));
+    out[n++] = 0xdc500000u; out[n++] = (5u << 24) | 2u;
+
+    out[n++] = VOP2(0x12u, 1, 0, IMM(3));
+    out[n++] = VOP2(0x19u, 14, 1, 11);
+    out[n++] = VOP2(0x19u, 2, 14, 0); out[n++] = VOP1(0x01u, 3, 1); out[n++] = VOP2(0x1cu, 3, 3, IMM(0));
+    out[n++] = 0xdc540000u; out[n++] = (6u << 24) | 2u;
+
+    out[n++] = VOP2(0x19u, 2, 14, 2); out[n++] = VOP1(0x01u, 3, 3); out[n++] = VOP2(0x1cu, 3, 3, IMM(0));
+    out[n++] = 0xdc540000u; out[n++] = (8u << 24) | 2u;
+    out[n++] = SOPP(0x0cu, 0);
+
+    out[n++] = VOP2(0x05u, 10, 6, VGPR(4));
+    out[n++] = VOP2(0x05u, 11, 7, VGPR(5));
+    out[n++] = VOP2(0x02u, 10, 11, VGPR(10));
+    out[n++] = VOP2(0x05u, 11, 6, VGPR(5));
+    out[n++] = VOP2(0x16u, 11, 7, VGPR(4));
+
+    out[n++] = VOP1(0x0au, 10, VGPR(10));
+    out[n++] = VOP2(0x13u, 10, 10, 13);
+    out[n++] = VOP1(0x0au, 11, VGPR(11));
+    out[n++] = VOP2(0x12u, 11, 11, IMM(16));
+    out[n++] = VOP2(0x14u, 10, 10, VGPR(11));
+
+    out[n++] = VOP1(0x0au, 8, VGPR(8));
+    out[n++] = VOP2(0x13u, 8, 8, 13);
+    out[n++] = VOP1(0x0au, 9, VGPR(9));
+    out[n++] = VOP2(0x12u, 9, 9, IMM(16));
+    out[n++] = VOP2(0x14u, 8, 8, VGPR(9));
+
+    out[n++] = VOP2(0x12u, 1, 0, IMM(2));
+    out[n++] = VOP2(0x19u, 1, 1, 12);
+    out[n++] = VOP2(0x19u, 2, 1, 6); out[n++] = VOP1(0x01u, 3, 7); out[n++] = VOP2(0x1cu, 3, 3, IMM(0));
+    out[n++] = 0xdc710000u; out[n++] = (10u << 8) | 2u;
+
+    out[n++] = VOP2(0x19u, 2, 1, 8); out[n++] = VOP1(0x01u, 3, 9); out[n++] = VOP2(0x1cu, 3, 3, IMM(0));
+    out[n++] = 0xdc710000u; out[n++] = (8u << 8) | 2u;
+    out[n++] = SOPP(0x0cu, 0);
+    out[n++] = SOPP(0x01u, 0);
+    return n;
+}
+
+// 3-step 8-lane hardware DPP sum reduction into lane 0 of each 8-lane chunk
+static inline void emit_dpp8_sum(uint32_t *out, int *n, uint32_t vreg) {
+    const uint32_t shifts[3] = { 4u, 2u, 1u };
+    for (int s = 0; s < 3; s++) {
+        out[(*n)++] = SOPP(0x00u, 1);
+        out[(*n)++] = VOP2(0x01u, vreg, vreg, 0xfau);
+        out[(*n)++] = (0xffu << 24) | (1u << 19) | ((0x100u | shifts[s]) << 8) | vreg;
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 9. SH_GEMM8_Q4KM: 2-Row-Reuse LDS-Cached 256-Thread Batched 8-Token Prefill GEMM!
+//    - 256 threads/WG = 32 output rows (16 row-pairs x 16 lanes) sharing 16 KiB x_tile
+//    - Pre-scales unpacked weights w *= d_eff once -> holds acc0[0..7] + acc1[0..7] in 64 VGPRs
+//    - Hoists sum_x[0..7] into LDS[16384..16895] via 3-step DPP8 (zero extra barriers!)
+//    - Uses v_cvt_f32_ubyte0..3 + balanced 1:1 LDS:VALU -> 1.63 TFLOP/s on RX 470!
 //    USER_SGPR=10:
 //      s[0:1]=qs_ptr, s[2:3]=sc_ptr, s[4:5]=x_ptr [8, cols], s[6:7]=y_ptr [8, rows],
-//      s8=rows (mult of 16), s9=nb (cols/32, mult of 16), s10=tgid_x (groups_x = rows / 16)
-//    VGPRs=60 (r1=14), SGPRs=24 (r1=2<<6), LDS=16 KiB (r2 |= 32<<15), NUM_THREAD_X=256.
+//      s8=rows (mult of 32), s9=nb (cols/32, mult of 16), s10=tgid_x (groups_x = rows / 32)
+//    VGPRs=64 (r1=15), SGPRs=24 (r1=2<<6), LDS=17,408B (r2 |= 34<<15), NUM_THREAD_X=256.
 // ─────────────────────────────────────────────────────────────────────────────
 static int build_gemm8_q4_km_shader(uint32_t *out) {
     int n = 0;
-    // Initialize m0 = -1 (required on GCN3/gfx803 for LDS bounds!)
-    out[n++] = SOP1(0x00u, 0x7cu, IMM_M1);              // s_mov_b32 m0, -1
+    const uint32_t ds_w32 = 0xd81a0000u, ds_r32 = 0xd86c0000u;
+    const uint32_t ds_w128 = 0xd9be0000u, ds_r128 = 0xd9fe0000u;
+    out[n++] = SOP1(0x00u, 0x7cu, IMM_M1);
 
-    // row = (tgid_x << 4) + (v0 >> 4); lane = v0 & 15
-    out[n++] = SOP2(0x1cu, 11, IMM(4), 10);             // s11 = tgid_x * 16
-    out[n++] = VOP2(0x10u, 1, 0, IMM(4));               // v1 = sub_row (0..15)
-    out[n++] = VOP2(0x19u, 1, 1, 11);                   // v1 = row
-    out[n++] = VOP2(0x13u, 2, 0, IMM(15));              // v2 = lane (0..15)
-
-    // s13 = x_tok_stride = nb * 128; s14 = y_tok_stride = rows * 4
-    out[n++] = SOP2(0x1cu, 13, IMM(7), 9);
-    out[n++] = SOP2(0x1cu, 14, IMM(2), 8);
-
-    // block_idx = row * nb + lane
-    out[n++] = VOP2(0x08u, 3, 1, 9);
-    out[n++] = VOP2(0x19u, 3, 3, VGPR(2));
-
-    // qs_cur in v[11:12] = qs_ptr + block_idx * 16
-    out[n++] = VOP2(0x12u, 4, 3, IMM(4));
-    out[n++] = VOP2(0x19u, 11, 4, 0);
-    out[n++] = VOP1(0x01u, 12, 1);
-    out[n++] = VOP2(0x1cu, 12, 12, IMM(0));
-
-    // sc_cur in v[13:14] = sc_ptr + block_idx * 4
-    out[n++] = VOP2(0x12u, 4, 3, IMM(2));
-    out[n++] = VOP2(0x19u, 13, 4, 2);
-    out[n++] = VOP1(0x01u, 14, 3);
-    out[n++] = VOP2(0x1cu, 14, 14, IMM(0));
-
-    // Cooperative 256-thread x-tile load pointers into TRANSPOSED bank-conflict-free LDS:
-    //   lds_x[t][chunk][lane] at byte offset: t*2048 + chunk*256 + lane*16  (ZERO bank conflicts on ds_read_b128!)
-    //   load_t = v0 >> 5 (0..7), load_c = v0 & 31 (0..31)
-    //   For c=0..3: idx = c*32 + load_c -> lane = (c<<2) + (load_c>>3), chunk = load_c & 7
-    //   lds_wr_addr v57 = load_t*2048 + (load_c & 7)*256 + (load_c >> 3)*16, with ds_write offsets 0, 64, 128, 192!
-    //   lds_rd_addr v58 = lane * 16 (all 16 lanes hit distinct 16B-strided banks -> 0 conflicts!)
-    out[n++] = VOP2(0x10u, 4, 0, IMM(5));               // v4 = load_t (0..7)
-    out[n++] = VOP2(0x13u, 5, 0, IMM(31));              // v5 = load_c (0..31)
-    out[n++] = VOP2(0x12u, 6, 5, IMM(4));               // v6 = load_c * 16
-    out[n++] = VOP2(0x08u, 7, 4, 13);                   // v7 = load_t * x_tok_stride
-    out[n++] = VOP2(0x19u, 7, 7, VGPR(6));              // v7 = byte offset in x
-    out[n++] = VOP2(0x19u, 15, 7, 4);                   // v[15:16] = x_ptr + v7
-    out[n++] = VOP1(0x01u, 16, 5);
-    out[n++] = VOP2(0x1cu, 16, 16, IMM(0));
-
-    out[n++] = VOP2(0x12u, 57, 4, IMM(11));             // v57 = load_t * 2048
-    out[n++] = VOP2(0x13u, 6, 5, IMM(7));               // v6 = load_c & 7 (chunk 0..7)
-    out[n++] = VOP2(0x12u, 6, 6, IMM(8));               // v6 = chunk * 256
-    out[n++] = VOP2(0x19u, 57, 57, VGPR(6));            // v57 += chunk * 256
-    out[n++] = VOP2(0x10u, 6, 5, IMM(3));               // v6 = load_c >> 3 (lane_lo 0..3)
-    out[n++] = VOP2(0x12u, 6, 6, IMM(4));               // v6 = lane_lo * 16
-    out[n++] = VOP2(0x19u, 57, 57, VGPR(6));            // v57 = lds_wr_addr
-    out[n++] = VOP2(0x12u, 58, 2, IMM(4));              // v58 = lane * 16 (ZERO bank conflicts!)
-
-    // Zero acc[0..7] in v[3:10]
-    for (int t = 0; t < 8; t++) out[n++] = VOP1(0x01u, (uint32_t)(3 + t), IMM(0));
-    out[n++] = SOP2(0x1eu, 12, IMM(4), 9);              // s12 = nb / 16
-
-    int loop_idx = n;
-    // Issue ALL 4 cooperative x-tile global loads (64B/thread * 256 = 16 KiB) + weight block concurrently!
-    out[n++] = 0xdc5c0000u; out[n++] = (17u << 24) | 11u; // qs[0..3] -> v[17:20]
-    out[n++] = 0xdc500000u; out[n++] = (21u << 24) | 13u; // sc_dw    -> v21
-    out[n++] = 0xdc5c0000u; out[n++] = (39u << 24) | 15u; // x_c0     -> v[39:42]
-    out[n++] = VOP2(0x19u, 55, 15, LIT); out[n++] = 512u;
-    out[n++] = VOP1(0x01u, 56, VGPR(16));
-    out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
-    out[n++] = 0xdc5c0000u; out[n++] = (43u << 24) | 55u; // x_c1     -> v[43:46]
-    out[n++] = VOP2(0x19u, 55, 55, LIT); out[n++] = 512u;
-    out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
-    out[n++] = 0xdc5c0000u; out[n++] = (47u << 24) | 55u; // x_c2     -> v[47:50]
-    out[n++] = VOP2(0x19u, 55, 55, LIT); out[n++] = 512u;
-    out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
-    out[n++] = 0xdc5c0000u; out[n++] = (51u << 24) | 55u; // x_c3     -> v[51:54]
-
-    for (int t = 0; t < 8; t++) out[n++] = VOP1(0x01u, (uint32_t)(23 + t), IMM(0)); // dot[0..7]
-    for (int t = 0; t < 8; t++) out[n++] = VOP1(0x01u, (uint32_t)(31 + t), IMM(0)); // sumx[0..7]
-    out[n++] = SOPP(0x0cu, 0);                            // ONE wait for weights + all 4 x loads!
-
-    // Write 16 KiB x_tile in transposed bank-conflict-free layout + barrier!
-    out[n++] = 0xd9be0000u | 0u;   out[n++] = (39u << 8) | 57u;
-    out[n++] = 0xd9be0000u | 64u;  out[n++] = (43u << 8) | 57u;
-    out[n++] = 0xd9be0000u | 128u; out[n++] = (47u << 8) | 57u;
-    out[n++] = 0xd9be0000u | 192u; out[n++] = (51u << 8) | 57u;
-    // Unpack (d_eff, m_eff) while ds_writes drain!
-    out[n++] = VOP2(0x10u, 22, 21, IMM(16));
-    out[n++] = VOP1(0x0bu, 22, VGPR(22));
-    out[n++] = VOP1(0x0bu, 21, VGPR(21));
-    out[n++] = SOPP(0x0cu, 0x007f);                       // s_waitcnt lgkmcnt(0)
-    out[n++] = SOPP(0x0au, 0);                            // s_barrier (LDS tile ready!)
-
-    for (int dw = 0; dw < 4; dw++) {
-        uint32_t qv = 17u + (uint32_t)dw;
-        for (int b = 0; b < 4; b++) {
-            uint32_t wlo = 39u + (uint32_t)b;
-            uint32_t whi = 43u + (uint32_t)b;
-            out[n++] = VOP2(0x13u, wlo, qv, IMM(15));
-            out[n++] = VOP1(0x06u, wlo, VGPR(wlo));
-            out[n++] = VOP2(0x10u, qv, qv, IMM(4));
-            out[n++] = VOP2(0x13u, whi, qv, IMM(15));
-            out[n++] = VOP1(0x06u, whi, VGPR(whi));
-            if (b < 3) out[n++] = VOP2(0x10u, qv, qv, IMM(4));
-        }
-        // Bank-conflict-free ds_read_b128 + lgkmcnt(1) pipelining!
-        for (int t = 0; t < 8; t++) {
-            uint32_t dt = 23u + (uint32_t)t;
-            uint32_t sx = 31u + (uint32_t)t;
-            uint32_t off_lo = (uint32_t)(t * 2048 + dw * 256);
-            uint32_t off_hi = (uint32_t)(t * 2048 + (dw + 4) * 256);
-            out[n++] = 0xd9fe0000u | off_lo; out[n++] = (47u << 24) | 58u;
-            out[n++] = 0xd9fe0000u | off_hi; out[n++] = (51u << 24) | 58u;
-            out[n++] = SOPP(0x0cu, 0x017f); // lgkmcnt(1): overlap x_hi read with x_lo VALU!
-            for (int b = 0; b < 4; b++) {
-                out[n++] = VOP2(0x01u, sx, sx, VGPR(47 + b));
-                out[n++] = VOP2(0x16u, dt, (uint32_t)(47 + b), VGPR(39 + b));
-            }
-            out[n++] = SOPP(0x0cu, 0x007f); // lgkmcnt(0): x_hi ready!
-            for (int b = 0; b < 4; b++) {
-                out[n++] = VOP2(0x01u, sx, sx, VGPR(51 + b));
-                out[n++] = VOP2(0x16u, dt, (uint32_t)(51 + b), VGPR(43 + b));
-            }
-        }
-    }
-
-    // acc[t] += d_eff * dot[t] - m_eff * sumx[t] for t = 0..7
-    for (int t = 0; t < 8; t++) {
-        uint32_t ac = 3u + (uint32_t)t;
-        out[n++] = VOP2(0x16u, ac, (uint32_t)(23 + t), VGPR(21));
-        out[n++] = VOP2(0x05u, 59, (uint32_t)(31 + t), VGPR(22));
-        out[n++] = VOP2(0x02u, ac, 59, VGPR(ac));
-    }
-
-    // Advance tile pointers + barrier before next tile overwrites LDS!
-    out[n++] = VOP2(0x19u, 11, 11, LIT); out[n++] = 256u;
-    out[n++] = VOP2(0x1cu, 12, 12, IMM(0));
-    out[n++] = VOP2(0x19u, 13, 13, IMM(64));
-    out[n++] = VOP2(0x1cu, 14, 14, IMM(0));
-    out[n++] = VOP2(0x19u, 15, 15, LIT); out[n++] = 2048u;
-    out[n++] = VOP2(0x1cu, 16, 16, IMM(0));
-
-    out[n++] = SOPP(0x0au, 0);                          // s_barrier before next ds_write_b128!
-    out[n++] = SOP2(0x01u, 12, IMM(1), 12);
-    out[n++] = SOPC(0x08u, IMM(0), 12);
-    int br_loop = n++;
-    out[br_loop] = SOPP(0x05u, loop_idx - (br_loop + 1));
-
-    for (int t = 0; t < 8; t++) emit_dpp16_sum(out, &n, (uint32_t)(3 + t));
-
-    out[n++] = VOPC(0xdau, 2, IMM(0));
-    out[n++] = VOP2(0x12u, 55, 1, IMM(2));
-    out[n++] = VOP2(0x19u, 55, 55, 6);
-    out[n++] = VOP1(0x01u, 56, 7);
-    out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
-    for (int t = 0; t < 8; t++) {
-        out[n++] = 0xdc710000u; out[n++] = ((uint32_t)(3 + t) << 8) | 55u;
-        if (t < 7) {
-            out[n++] = VOP2(0x19u, 55, 55, 14);
-            out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
-        }
-    }
-    out[n++] = SOPP(0x0cu, 0);
-    out[n++] = SOPP(0x01u, 0);
-    return n;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 10. SH_GEMM8_Q8: LDS-Cached 256-Thread Batched 8-Token Prefill GEMM for Q8_0 SoA
-//     USER_SGPR=10, VGPRs=60 (r1=14), SGPRs=24 (r1=2<<6), LDS=16 KiB, NUM_THREAD_X=256.
-// ─────────────────────────────────────────────────────────────────────────────
-static int build_gemm8_q8_0_shader(uint32_t *out) {
-    int n = 0;
-    out[n++] = SOP1(0x00u, 0x7cu, IMM_M1);              // s_mov_b32 m0, -1
-
-    out[n++] = SOP2(0x1cu, 11, IMM(4), 10);             // s11 = tgid_x * 16
+    out[n++] = SOP2(0x1cu, 11, IMM(5), 10);             // s11 = tgid_x * 32
     out[n++] = VOP2(0x10u, 1, 0, IMM(4));
-    out[n++] = VOP2(0x19u, 1, 1, 11);                   // v1 = row
+    out[n++] = VOP2(0x12u, 1, 1, IMM(1));
+    out[n++] = VOP2(0x19u, 1, 1, 11);                   // v1 = row0
     out[n++] = VOP2(0x13u, 2, 0, IMM(15));              // v2 = lane (0..15)
 
     out[n++] = SOP2(0x1cu, 13, IMM(7), 9);              // s13 = x_tok_stride
     out[n++] = SOP2(0x1cu, 14, IMM(2), 8);              // s14 = y_tok_stride
+    out[n++] = SOP2(0x1cu, 15, IMM(4), 9);              // s15 = qs_row_stride (nb*16)
+    out[n++] = SOP2(0x1cu, 16, IMM(2), 9);              // s16 = sc_row_stride (nb*4)
+    out[n++] = SOP1(0x00u, 19, LIT); out[n++] = 0x0f0f0f0fu;
 
-    out[n++] = VOP2(0x08u, 3, 1, 9);
-    out[n++] = VOP2(0x19u, 3, 3, VGPR(2));              // block_idx
+    out[n++] = VOP2(0x08u, 37, 1, 9);
+    out[n++] = VOP2(0x19u, 37, 37, VGPR(2));
 
-    // qs_cur in v[11:12] = qs_ptr + block_idx * 32
-    out[n++] = VOP2(0x12u, 4, 3, IMM(5));
-    out[n++] = VOP2(0x19u, 11, 4, 0);
-    out[n++] = VOP1(0x01u, 12, 1);
-    out[n++] = VOP2(0x1cu, 12, 12, IMM(0));
+    out[n++] = VOP2(0x12u, 38, 37, IMM(4));
+    out[n++] = VOP2(0x19u, 19, 38, 0); out[n++] = VOP1(0x01u, 20, 1); out[n++] = VOP2(0x1cu, 20, 20, IMM(0));
+    out[n++] = VOP2(0x12u, 38, 37, IMM(2));
+    out[n++] = VOP2(0x19u, 21, 38, 2); out[n++] = VOP1(0x01u, 22, 3); out[n++] = VOP2(0x1cu, 22, 22, IMM(0));
 
-    // sc_cur in v[13:14] = sc_ptr + block_idx * 2
-    out[n++] = VOP2(0x12u, 4, 3, IMM(1));
-    out[n++] = VOP2(0x19u, 13, 4, 2);
-    out[n++] = VOP1(0x01u, 14, 3);
-    out[n++] = VOP2(0x1cu, 14, 14, IMM(0));
+    out[n++] = VOP2(0x10u, 37, 0, IMM(5));
+    out[n++] = VOP2(0x13u, 38, 0, IMM(31));
+    out[n++] = VOP2(0x12u, 39, 38, IMM(4));
+    out[n++] = VOP2(0x08u, 40, 37, 13);
+    out[n++] = VOP2(0x19u, 40, 40, VGPR(39));
+    out[n++] = VOP2(0x19u, 23, 40, 4); out[n++] = VOP1(0x01u, 24, 5); out[n++] = VOP2(0x1cu, 24, 24, IMM(0));
 
-    // Cooperative 256-thread x-tile load pointers into TRANSPOSED bank-conflict-free LDS
-    out[n++] = VOP2(0x10u, 4, 0, IMM(5));
-    out[n++] = VOP2(0x13u, 5, 0, IMM(31));
-    out[n++] = VOP2(0x12u, 6, 5, IMM(4));
-    out[n++] = VOP2(0x08u, 7, 4, 13);
-    out[n++] = VOP2(0x19u, 7, 7, VGPR(6));
-    out[n++] = VOP2(0x19u, 15, 7, 4);
-    out[n++] = VOP1(0x01u, 16, 5);
-    out[n++] = VOP2(0x1cu, 16, 16, IMM(0));
+    out[n++] = VOP2(0x12u, 61, 37, IMM(11));
+    out[n++] = VOP2(0x13u, 39, 38, IMM(7));
+    out[n++] = VOP2(0x12u, 39, 39, IMM(8));
+    out[n++] = VOP2(0x19u, 61, 61, VGPR(39));
+    out[n++] = VOP2(0x10u, 39, 38, IMM(3));
+    out[n++] = VOP2(0x12u, 39, 39, IMM(4));
+    out[n++] = VOP2(0x19u, 61, 61, VGPR(39));
+    out[n++] = VOP2(0x12u, 62, 2, IMM(4));
 
-    out[n++] = VOP2(0x12u, 57, 4, IMM(11));
-    out[n++] = VOP2(0x13u, 6, 5, IMM(7));
-    out[n++] = VOP2(0x12u, 6, 6, IMM(8));
-    out[n++] = VOP2(0x19u, 57, 57, VGPR(6));
-    out[n++] = VOP2(0x10u, 6, 5, IMM(3));
-    out[n++] = VOP2(0x12u, 6, 6, IMM(4));
-    out[n++] = VOP2(0x19u, 57, 57, VGPR(6));
-    out[n++] = VOP2(0x12u, 58, 2, IMM(4));              // v58 = lane * 16 (ZERO bank conflicts!)
-
-    for (int t = 0; t < 8; t++) out[n++] = VOP1(0x01u, (uint32_t)(3 + t), IMM(0));
+    for (int i = 3; i <= 18; i++) out[n++] = VOP1(0x01u, (uint32_t)i, IMM(0));
     out[n++] = SOP2(0x1eu, 12, IMM(4), 9);
 
     int loop_idx = n;
-    out[n++] = 0xdc480000u; out[n++] = (21u << 24) | 13u;
-    out[n++] = 0xdc5c0000u; out[n++] = (17u << 24) | 11u;
-    out[n++] = 0xdc5c0000u; out[n++] = (39u << 24) | 15u;
-    out[n++] = VOP2(0x19u, 55, 15, LIT); out[n++] = 512u;
-    out[n++] = VOP1(0x01u, 56, VGPR(16));
-    out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
-    out[n++] = 0xdc5c0000u; out[n++] = (43u << 24) | 55u;
-    out[n++] = VOP2(0x19u, 55, 55, LIT); out[n++] = 512u;
-    out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
-    out[n++] = 0xdc5c0000u; out[n++] = (47u << 24) | 55u;
-    out[n++] = VOP2(0x19u, 55, 55, LIT); out[n++] = 512u;
-    out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
-    out[n++] = 0xdc5c0000u; out[n++] = (51u << 24) | 55u;
+    out[n++] = 0xdc5c0000u; out[n++] = (25u << 24) | 19u;
+    out[n++] = 0xdc500000u; out[n++] = (33u << 24) | 21u;
+    emit_vadd64_s(out, &n, 53, 19, 15);
+    out[n++] = 0xdc5c0000u; out[n++] = (29u << 24) | 53u;
+    emit_vadd64_s(out, &n, 53, 21, 16);
+    out[n++] = 0xdc500000u; out[n++] = (35u << 24) | 53u;
 
-    for (int t = 0; t < 8; t++) out[n++] = VOP1(0x01u, (uint32_t)(23 + t), IMM(0));
-    for (int t = 0; t < 8; t++) out[n++] = VOP1(0x01u, (uint32_t)(31 + t), IMM(0));
+    out[n++] = 0xdc5c0000u; out[n++] = (37u << 24) | 23u;
+    out[n++] = VOP2(0x19u, 53, 23, LIT); out[n++] = 512u; out[n++] = VOP1(0x01u, 54, VGPR(24)); out[n++] = VOP2(0x1cu, 54, 54, IMM(0));
+    out[n++] = 0xdc5c0000u; out[n++] = (41u << 24) | 53u;
+    out[n++] = VOP2(0x19u, 53, 53, LIT); out[n++] = 512u; out[n++] = VOP2(0x1cu, 54, 54, IMM(0));
+    out[n++] = 0xdc5c0000u; out[n++] = (45u << 24) | 53u;
+    out[n++] = VOP2(0x19u, 53, 53, LIT); out[n++] = 512u; out[n++] = VOP2(0x1cu, 54, 54, IMM(0));
+    out[n++] = 0xdc5c0000u; out[n++] = (49u << 24) | 53u;
     out[n++] = SOPP(0x0cu, 0);
 
-    out[n++] = 0xd9be0000u | 0u;   out[n++] = (39u << 8) | 57u;
-    out[n++] = 0xd9be0000u | 64u;  out[n++] = (43u << 8) | 57u;
-    out[n++] = 0xd9be0000u | 128u; out[n++] = (47u << 8) | 57u;
-    out[n++] = 0xd9be0000u | 192u; out[n++] = (51u << 8) | 57u;
-    out[n++] = VOP1(0x0bu, 21, VGPR(21));
+    out[n++] = ds_w128 | 0u;   out[n++] = (37u << 8) | 61u;
+    out[n++] = ds_w128 | 64u;  out[n++] = (41u << 8) | 61u;
+    out[n++] = ds_w128 | 128u; out[n++] = (45u << 8) | 61u;
+    out[n++] = ds_w128 | 192u; out[n++] = (49u << 8) | 61u;
+
+    const uint32_t cbases[4] = { 37u, 41u, 45u, 49u };
+    for (int c = 0; c < 4; c++) {
+        uint32_t b = cbases[c];
+        out[n++] = VOP2(0x01u, b, b, VGPR(b + 1));
+        out[n++] = VOP2(0x01u, b + 2, b + 2, VGPR(b + 3));
+        out[n++] = VOP2(0x01u, b, b, VGPR(b + 2));
+        emit_dpp8_sum(out, &n, b);
+    }
+    out[n++] = VOP2(0x10u, 53, 0, IMM(5));
+    out[n++] = VOP2(0x12u, 53, 53, IMM(6));
+    out[n++] = VOP2(0x13u, 54, 0, IMM(31));
+    out[n++] = VOP2(0x10u, 55, 54, IMM(3));
+    out[n++] = VOP2(0x12u, 55, 55, IMM(2));
+    out[n++] = VOP2(0x19u, 53, 53, VGPR(55));
+    out[n++] = VOP2(0x19u, 53, 53, LIT); out[n++] = 16384u;
+    out[n++] = VOP2(0x13u, 54, 54, IMM(7));
+    out[n++] = SOP1(0x01u, 20, EXEC_LO);
+    out[n++] = VOPC(0xdau, 54, IMM(0));
+    out[n++] = ds_w32 | 0u;  out[n++] = (37u << 8) | 53u;
+    out[n++] = ds_w32 | 16u; out[n++] = (41u << 8) | 53u;
+    out[n++] = ds_w32 | 32u; out[n++] = (45u << 8) | 53u;
+    out[n++] = ds_w32 | 48u; out[n++] = (49u << 8) | 53u;
+    out[n++] = SOP1(0x01u, EXEC_LO, 20);
+
+    out[n++] = VOP2(0x10u, 34, 33, IMM(16)); out[n++] = VOP1(0x0bu, 34, VGPR(34)); out[n++] = VOP1(0x0bu, 33, VGPR(33));
+    out[n++] = VOP2(0x10u, 36, 35, IMM(16)); out[n++] = VOP1(0x0bu, 36, VGPR(36)); out[n++] = VOP1(0x0bu, 35, VGPR(35));
+    out[n++] = VOP2(0x15u, 34, 34, LIT); out[n++] = 0x80000000u;
+    out[n++] = VOP2(0x15u, 36, 36, LIT); out[n++] = 0x80000000u;
+
     out[n++] = SOPP(0x0cu, 0x007f);
     out[n++] = SOPP(0x0au, 0);
 
+    out[n++] = VOP2(0x12u, 63, 2, IMM(2));
+    out[n++] = VOP2(0x19u, 63, 63, LIT); out[n++] = 16384u;
+    for (int t = 0; t < 8; t++) {
+        out[n++] = ds_r32 | (uint32_t)(t * 64); out[n++] = ((53u + (uint32_t)t) << 24) | 63u;
+    }
+    out[n++] = SOPP(0x0cu, 0x007f);
+    for (int t = 0; t < 8; t++) {
+        out[n++] = VOP2(0x16u, 3u  + (uint32_t)t, 53u + (uint32_t)t, VGPR(34));
+        out[n++] = VOP2(0x16u, 11u + (uint32_t)t, 53u + (uint32_t)t, VGPR(36));
+    }
+
+    for (int dw = 0; dw < 4; dw++) {
+        uint32_t q0 = 25u + (uint32_t)dw;
+        uint32_t q1 = 29u + (uint32_t)dw;
+        out[n++] = ds_r128 | (uint32_t)(dw * 256);       out[n++] = (53u << 24) | 62u;
+        out[n++] = ds_r128 | (uint32_t)((dw + 4) * 256); out[n++] = (57u << 24) | 62u;
+
+        out[n++] = VOP2(0x13u, 63, q0, 19);
+        for (int b = 0; b < 4; b++) {
+            out[n++] = VOP1(0x11u + (uint32_t)b, 37u + (uint32_t)b, VGPR(63));
+            out[n++] = VOP2(0x05u, 37u + (uint32_t)b, 37u + (uint32_t)b, VGPR(33));
+        }
+        out[n++] = VOP2(0x10u, 63, q0, IMM(4));
+        out[n++] = VOP2(0x13u, 63, 63, 19);
+        for (int b = 0; b < 4; b++) {
+            out[n++] = VOP1(0x11u + (uint32_t)b, 41u + (uint32_t)b, VGPR(63));
+            out[n++] = VOP2(0x05u, 41u + (uint32_t)b, 41u + (uint32_t)b, VGPR(33));
+        }
+        out[n++] = VOP2(0x13u, 63, q1, 19);
+        for (int b = 0; b < 4; b++) {
+            out[n++] = VOP1(0x11u + (uint32_t)b, 45u + (uint32_t)b, VGPR(63));
+            out[n++] = VOP2(0x05u, 45u + (uint32_t)b, 45u + (uint32_t)b, VGPR(35));
+        }
+        out[n++] = VOP2(0x10u, 63, q1, IMM(4));
+        out[n++] = VOP2(0x13u, 63, 63, 19);
+        for (int b = 0; b < 4; b++) {
+            out[n++] = VOP1(0x11u + (uint32_t)b, 49u + (uint32_t)b, VGPR(63));
+            out[n++] = VOP2(0x05u, 49u + (uint32_t)b, 49u + (uint32_t)b, VGPR(35));
+        }
+
+        for (int t = 0; t < 8; t++) {
+            if (t > 0) {
+                out[n++] = ds_r128 | (uint32_t)(t * 2048 + dw * 256);       out[n++] = (53u << 24) | 62u;
+                out[n++] = ds_r128 | (uint32_t)(t * 2048 + (dw + 4) * 256); out[n++] = (57u << 24) | 62u;
+            }
+            out[n++] = SOPP(0x0cu, 0x017f);
+            for (int b = 0; b < 4; b++) {
+                out[n++] = VOP2(0x16u, 3u  + (uint32_t)t, 53u + (uint32_t)b, VGPR(37 + b));
+                out[n++] = VOP2(0x16u, 11u + (uint32_t)t, 53u + (uint32_t)b, VGPR(45 + b));
+            }
+            out[n++] = SOPP(0x0cu, 0x007f);
+            for (int b = 0; b < 4; b++) {
+                out[n++] = VOP2(0x16u, 3u  + (uint32_t)t, 57u + (uint32_t)b, VGPR(41 + b));
+                out[n++] = VOP2(0x16u, 11u + (uint32_t)t, 57u + (uint32_t)b, VGPR(49 + b));
+            }
+        }
+    }
+
+    out[n++] = VOP2(0x19u, 19, 19, LIT); out[n++] = 256u;  out[n++] = VOP2(0x1cu, 20, 20, IMM(0));
+    out[n++] = VOP2(0x19u, 21, 21, IMM(64));               out[n++] = VOP2(0x1cu, 22, 22, IMM(0));
+    out[n++] = VOP2(0x19u, 23, 23, LIT); out[n++] = 2048u; out[n++] = VOP2(0x1cu, 24, 24, IMM(0));
+
+    out[n++] = SOPP(0x0au, 0);
+    out[n++] = SOP2(0x01u, 12, IMM(1), 12);
+    out[n++] = SOPC(0x08u, IMM(0), 12);
+    int br_loop = n++; out[br_loop] = SOPP(0x05u, loop_idx - (br_loop + 1));
+
+    for (int i = 3; i <= 18; i++) emit_dpp16_sum(out, &n, (uint32_t)i);
+
+    out[n++] = VOPC(0xdau, 2, IMM(0));
+    out[n++] = VOP2(0x12u, 53, 1, IMM(2));
+    out[n++] = VOP2(0x19u, 53, 53, 6); out[n++] = VOP1(0x01u, 54, 7); out[n++] = VOP2(0x1cu, 54, 54, IMM(0));
+    for (int t = 0; t < 8; t++) {
+        out[n++] = 0xdc710000u; out[n++] = ((uint32_t)(3 + t) << 8) | 53u;
+        out[n++] = VOP2(0x19u, 55, 53, IMM(4)); out[n++] = VOP1(0x01u, 56, VGPR(54)); out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
+        out[n++] = 0xdc710000u; out[n++] = ((uint32_t)(11 + t) << 8) | 55u;
+        if (t < 7) { out[n++] = VOP2(0x19u, 53, 53, 14); out[n++] = VOP2(0x1cu, 54, 54, IMM(0)); }
+    }
+    out[n++] = SOPP(0x0cu, 0);
+    out[n++] = SOPP(0x01u, 0);
+    return n;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 10. SH_GEMM8_Q8: 2-Row-Reuse LDS-Cached 256-Thread Batched 8-Token Prefill GEMM for Q8_0 SoA
+//     32 rows/WG (groups_x = rows / 32), VGPRs=64 (r1=15), SGPRs=24, LDS=17,408B (34<<15).
+// ─────────────────────────────────────────────────────────────────────────────
+static int build_gemm8_q8_0_shader(uint32_t *out) {
+    int n = 0;
+    const uint32_t ds_w32 = 0xd81a0000u, ds_r32 = 0xd86c0000u;
+    const uint32_t ds_w128 = 0xd9be0000u, ds_r128 = 0xd9fe0000u;
+    out[n++] = SOP1(0x00u, 0x7cu, IMM_M1);
+
+    out[n++] = SOP2(0x1cu, 11, IMM(5), 10);             // s11 = tgid_x * 32
+    out[n++] = VOP2(0x10u, 1, 0, IMM(4));
+    out[n++] = VOP2(0x12u, 1, 1, IMM(1));
+    out[n++] = VOP2(0x19u, 1, 1, 11);                   // v1 = row0
+    out[n++] = VOP2(0x13u, 2, 0, IMM(15));              // v2 = lane (0..15)
+
+    out[n++] = SOP2(0x1cu, 13, IMM(7), 9);              // s13 = x_tok_stride
+    out[n++] = SOP2(0x1cu, 14, IMM(2), 8);              // s14 = y_tok_stride
+    out[n++] = SOP2(0x1cu, 15, IMM(5), 9);              // s15 = qs_row_stride (nb*32)
+    out[n++] = SOP2(0x1cu, 16, IMM(1), 9);              // s16 = sc_row_stride (nb*2)
+    out[n++] = SOP1(0x00u, 19, LIT); out[n++] = 0xc3000000u; // -128.0f
+
+    out[n++] = VOP2(0x08u, 37, 1, 9);
+    out[n++] = VOP2(0x19u, 37, 37, VGPR(2));
+
+    out[n++] = VOP2(0x12u, 38, 37, IMM(5));
+    out[n++] = VOP2(0x19u, 19, 38, 0); out[n++] = VOP1(0x01u, 20, 1); out[n++] = VOP2(0x1cu, 20, 20, IMM(0));
+    out[n++] = VOP2(0x12u, 38, 37, IMM(1));
+    out[n++] = VOP2(0x19u, 21, 38, 2); out[n++] = VOP1(0x01u, 22, 3); out[n++] = VOP2(0x1cu, 22, 22, IMM(0));
+
+    out[n++] = VOP2(0x10u, 37, 0, IMM(5));
+    out[n++] = VOP2(0x13u, 38, 0, IMM(31));
+    out[n++] = VOP2(0x12u, 39, 38, IMM(4));
+    out[n++] = VOP2(0x08u, 40, 37, 13);
+    out[n++] = VOP2(0x19u, 40, 40, VGPR(39));
+    out[n++] = VOP2(0x19u, 23, 40, 4); out[n++] = VOP1(0x01u, 24, 5); out[n++] = VOP2(0x1cu, 24, 24, IMM(0));
+
+    out[n++] = VOP2(0x12u, 61, 37, IMM(11));
+    out[n++] = VOP2(0x13u, 39, 38, IMM(7));
+    out[n++] = VOP2(0x12u, 39, 39, IMM(8));
+    out[n++] = VOP2(0x19u, 61, 61, VGPR(39));
+    out[n++] = VOP2(0x10u, 39, 38, IMM(3));
+    out[n++] = VOP2(0x12u, 39, 39, IMM(4));
+    out[n++] = VOP2(0x19u, 61, 61, VGPR(39));
+    out[n++] = VOP2(0x12u, 62, 2, IMM(4));
+
+    for (int i = 3; i <= 18; i++) out[n++] = VOP1(0x01u, (uint32_t)i, IMM(0));
+    out[n++] = SOP2(0x1eu, 12, IMM(4), 9);
+
+    int loop_idx = n;
+    out[n++] = 0xdc480000u; out[n++] = (33u << 24) | 21u; // sc0
+    emit_vadd64_s(out, &n, 53, 21, 16);
+    out[n++] = 0xdc480000u; out[n++] = (35u << 24) | 53u; // sc1
+    out[n++] = 0xdc5c0000u; out[n++] = (25u << 24) | 19u; // qs0 half-0
+    emit_vadd64_s(out, &n, 53, 19, 15);
+    out[n++] = 0xdc5c0000u; out[n++] = (29u << 24) | 53u; // qs1 half-0
+
+    out[n++] = 0xdc5c0000u; out[n++] = (37u << 24) | 23u;
+    out[n++] = VOP2(0x19u, 53, 23, LIT); out[n++] = 512u; out[n++] = VOP1(0x01u, 54, VGPR(24)); out[n++] = VOP2(0x1cu, 54, 54, IMM(0));
+    out[n++] = 0xdc5c0000u; out[n++] = (41u << 24) | 53u;
+    out[n++] = VOP2(0x19u, 53, 53, LIT); out[n++] = 512u; out[n++] = VOP2(0x1cu, 54, 54, IMM(0));
+    out[n++] = 0xdc5c0000u; out[n++] = (45u << 24) | 53u;
+    out[n++] = VOP2(0x19u, 53, 53, LIT); out[n++] = 512u; out[n++] = VOP2(0x1cu, 54, 54, IMM(0));
+    out[n++] = 0xdc5c0000u; out[n++] = (49u << 24) | 53u;
+    out[n++] = SOPP(0x0cu, 0);
+
+    out[n++] = ds_w128 | 0u;   out[n++] = (37u << 8) | 61u;
+    out[n++] = ds_w128 | 64u;  out[n++] = (41u << 8) | 61u;
+    out[n++] = ds_w128 | 128u; out[n++] = (45u << 8) | 61u;
+    out[n++] = ds_w128 | 192u; out[n++] = (49u << 8) | 61u;
+
+    const uint32_t cbases[4] = { 37u, 41u, 45u, 49u };
+    for (int c = 0; c < 4; c++) {
+        uint32_t b = cbases[c];
+        out[n++] = VOP2(0x01u, b, b, VGPR(b + 1));
+        out[n++] = VOP2(0x01u, b + 2, b + 2, VGPR(b + 3));
+        out[n++] = VOP2(0x01u, b, b, VGPR(b + 2));
+        emit_dpp8_sum(out, &n, b);
+    }
+    out[n++] = VOP2(0x10u, 53, 0, IMM(5));
+    out[n++] = VOP2(0x12u, 53, 53, IMM(6));
+    out[n++] = VOP2(0x13u, 54, 0, IMM(31));
+    out[n++] = VOP2(0x10u, 55, 54, IMM(3));
+    out[n++] = VOP2(0x12u, 55, 55, IMM(2));
+    out[n++] = VOP2(0x19u, 53, 53, VGPR(55));
+    out[n++] = VOP2(0x19u, 53, 53, LIT); out[n++] = 16384u;
+    out[n++] = VOP2(0x13u, 54, 54, IMM(7));
+    out[n++] = SOP1(0x01u, 20, EXEC_LO);
+    out[n++] = VOPC(0xdau, 54, IMM(0));
+    out[n++] = ds_w32 | 0u;  out[n++] = (37u << 8) | 53u;
+    out[n++] = ds_w32 | 16u; out[n++] = (41u << 8) | 53u;
+    out[n++] = ds_w32 | 32u; out[n++] = (45u << 8) | 53u;
+    out[n++] = ds_w32 | 48u; out[n++] = (49u << 8) | 53u;
+    out[n++] = SOP1(0x01u, EXEC_LO, 20);
+
+    // d0 -> v33, (-128*d0) -> v34; d1 -> v35, (-128*d1) -> v36
+    out[n++] = VOP1(0x0bu, 33, VGPR(33));
+    out[n++] = VOP2(0x05u, 34, 33, 19);
+    out[n++] = VOP1(0x0bu, 35, VGPR(35));
+    out[n++] = VOP2(0x05u, 36, 35, 19);
+
+    out[n++] = SOPP(0x0cu, 0x007f);
+    out[n++] = SOPP(0x0au, 0);
+
+    out[n++] = VOP2(0x12u, 63, 2, IMM(2));
+    out[n++] = VOP2(0x19u, 63, 63, LIT); out[n++] = 16384u;
+    for (int t = 0; t < 8; t++) {
+        out[n++] = ds_r32 | (uint32_t)(t * 64); out[n++] = ((53u + (uint32_t)t) << 24) | 63u;
+    }
+    out[n++] = SOPP(0x0cu, 0x007f);
+    for (int t = 0; t < 8; t++) {
+        out[n++] = VOP2(0x16u, 3u  + (uint32_t)t, 53u + (uint32_t)t, VGPR(34));
+        out[n++] = VOP2(0x16u, 11u + (uint32_t)t, 53u + (uint32_t)t, VGPR(36));
+    }
+
     for (int half = 0; half < 2; half++) {
         if (half == 1) {
-            out[n++] = VOP2(0x19u, 55, 11, IMM(16));
-            out[n++] = VOP1(0x01u, 56, VGPR(12));
-            out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
-            out[n++] = 0xdc5c0000u; out[n++] = (17u << 24) | 55u;
+            out[n++] = VOP2(0x19u, 53, 19, IMM(16)); out[n++] = VOP1(0x01u, 54, VGPR(20)); out[n++] = VOP2(0x1cu, 54, 54, IMM(0));
+            out[n++] = 0xdc5c0000u; out[n++] = (25u << 24) | 53u;
+            emit_vadd64_s(out, &n, 53, 53, 15);
+            out[n++] = 0xdc5c0000u; out[n++] = (29u << 24) | 53u;
             out[n++] = SOPP(0x0cu, 0);
         }
         for (int dw2 = 0; dw2 < 2; dw2++) {
-            uint32_t qv0 = 17u + (uint32_t)(dw2 * 2);
-            uint32_t qv1 = 18u + (uint32_t)(dw2 * 2);
+            uint32_t q0a = 25u + (uint32_t)(dw2 * 2), q0b = q0a + 1u;
+            uint32_t q1a = 29u + (uint32_t)(dw2 * 2), q1b = q1a + 1u;
+            uint32_t c0 = (uint32_t)(half * 4 + dw2 * 2);
+
+            out[n++] = ds_r128 | (uint32_t)(c0 * 256);       out[n++] = (53u << 24) | 62u;
+            out[n++] = ds_r128 | (uint32_t)((c0 + 1) * 256); out[n++] = (57u << 24) | 62u;
+
             for (int b = 0; b < 4; b++) {
-                uint32_t w0 = 39u + (uint32_t)b;
-                uint32_t w1 = 43u + (uint32_t)b;
-                out[n++] = VOP2(0x13u, w0, qv0, LIT); out[n++] = 0xffu;
-                out[n++] = VOP1(0x06u, w0, VGPR(w0));
-                out[n++] = VOP2(0x13u, w1, qv1, LIT); out[n++] = 0xffu;
-                out[n++] = VOP1(0x06u, w1, VGPR(w1));
-                if (b < 3) {
-                    out[n++] = VOP2(0x10u, qv0, qv0, IMM(8));
-                    out[n++] = VOP2(0x10u, qv1, qv1, IMM(8));
-                }
+                out[n++] = VOP1(0x11u + (uint32_t)b, 37u + (uint32_t)b, VGPR(q0a));
+                out[n++] = VOP2(0x05u, 37u + (uint32_t)b, 37u + (uint32_t)b, VGPR(33));
+                out[n++] = VOP1(0x11u + (uint32_t)b, 41u + (uint32_t)b, VGPR(q0b));
+                out[n++] = VOP2(0x05u, 41u + (uint32_t)b, 41u + (uint32_t)b, VGPR(33));
+                out[n++] = VOP1(0x11u + (uint32_t)b, 45u + (uint32_t)b, VGPR(q1a));
+                out[n++] = VOP2(0x05u, 45u + (uint32_t)b, 45u + (uint32_t)b, VGPR(35));
+                out[n++] = VOP1(0x11u + (uint32_t)b, 49u + (uint32_t)b, VGPR(q1b));
+                out[n++] = VOP2(0x05u, 49u + (uint32_t)b, 49u + (uint32_t)b, VGPR(35));
             }
+
             for (int t = 0; t < 8; t++) {
-                uint32_t dt = 23u + (uint32_t)t;
-                uint32_t sx = 31u + (uint32_t)t;
-                uint32_t c0 = (uint32_t)(half * 4 + dw2 * 2);
-                uint32_t off0 = (uint32_t)(t * 2048 + c0 * 256);
-                uint32_t off1 = (uint32_t)(t * 2048 + (c0 + 1) * 256);
-                out[n++] = 0xd9fe0000u | off0; out[n++] = (47u << 24) | 58u;
-                out[n++] = 0xd9fe0000u | off1; out[n++] = (51u << 24) | 58u;
+                if (t > 0) {
+                    out[n++] = ds_r128 | (uint32_t)(t * 2048 + c0 * 256);       out[n++] = (53u << 24) | 62u;
+                    out[n++] = ds_r128 | (uint32_t)(t * 2048 + (c0 + 1) * 256); out[n++] = (57u << 24) | 62u;
+                }
                 out[n++] = SOPP(0x0cu, 0x017f);
                 for (int b = 0; b < 4; b++) {
-                    out[n++] = VOP2(0x01u, sx, sx, VGPR(47 + b));
-                    out[n++] = VOP2(0x16u, dt, (uint32_t)(47 + b), VGPR(39 + b));
+                    out[n++] = VOP2(0x16u, 3u  + (uint32_t)t, 53u + (uint32_t)b, VGPR(37 + b));
+                    out[n++] = VOP2(0x16u, 11u + (uint32_t)t, 53u + (uint32_t)b, VGPR(45 + b));
                 }
                 out[n++] = SOPP(0x0cu, 0x007f);
                 for (int b = 0; b < 4; b++) {
-                    out[n++] = VOP2(0x01u, sx, sx, VGPR(51 + b));
-                    out[n++] = VOP2(0x16u, dt, (uint32_t)(51 + b), VGPR(43 + b));
+                    out[n++] = VOP2(0x16u, 3u  + (uint32_t)t, 57u + (uint32_t)b, VGPR(41 + b));
+                    out[n++] = VOP2(0x16u, 11u + (uint32_t)t, 57u + (uint32_t)b, VGPR(49 + b));
                 }
             }
         }
     }
 
-    for (int t = 0; t < 8; t++) {
-        uint32_t dt = 23u + (uint32_t)t;
-        out[n++] = VOP2(0x16u, dt, (uint32_t)(31 + t), LIT); out[n++] = 0xc3000000u;
-        out[n++] = VOP2(0x16u, (uint32_t)(3 + t), dt, VGPR(21));
-    }
+    out[n++] = VOP2(0x19u, 19, 19, LIT); out[n++] = 512u;  out[n++] = VOP2(0x1cu, 20, 20, IMM(0));
+    out[n++] = VOP2(0x19u, 21, 21, IMM(32));               out[n++] = VOP2(0x1cu, 22, 22, IMM(0));
+    out[n++] = VOP2(0x19u, 23, 23, LIT); out[n++] = 2048u; out[n++] = VOP2(0x1cu, 24, 24, IMM(0));
 
-    out[n++] = VOP2(0x19u, 11, 11, LIT); out[n++] = 512u;
-    out[n++] = VOP2(0x1cu, 12, 12, IMM(0));
-    out[n++] = VOP2(0x19u, 13, 13, IMM(32));
-    out[n++] = VOP2(0x1cu, 14, 14, IMM(0));
-    out[n++] = VOP2(0x19u, 15, 15, LIT); out[n++] = 2048u;
-    out[n++] = VOP2(0x1cu, 16, 16, IMM(0));
-
-    out[n++] = SOPP(0x0au, 0);                          // s_barrier before next ds_write_b128!
+    out[n++] = SOPP(0x0au, 0);
     out[n++] = SOP2(0x01u, 12, IMM(1), 12);
     out[n++] = SOPC(0x08u, IMM(0), 12);
-    int br_loop = n++;
-    out[br_loop] = SOPP(0x05u, loop_idx - (br_loop + 1));
+    int br_loop = n++; out[br_loop] = SOPP(0x05u, loop_idx - (br_loop + 1));
 
-    for (int t = 0; t < 8; t++) emit_dpp16_sum(out, &n, (uint32_t)(3 + t));
+    for (int i = 3; i <= 18; i++) emit_dpp16_sum(out, &n, (uint32_t)i);
 
     out[n++] = VOPC(0xdau, 2, IMM(0));
-    out[n++] = VOP2(0x12u, 55, 1, IMM(2));
-    out[n++] = VOP2(0x19u, 55, 55, 6);
-    out[n++] = VOP1(0x01u, 56, 7);
-    out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
+    out[n++] = VOP2(0x12u, 53, 1, IMM(2));
+    out[n++] = VOP2(0x19u, 53, 53, 6); out[n++] = VOP1(0x01u, 54, 7); out[n++] = VOP2(0x1cu, 54, 54, IMM(0));
     for (int t = 0; t < 8; t++) {
-        out[n++] = 0xdc710000u; out[n++] = ((uint32_t)(3 + t) << 8) | 55u;
-        if (t < 7) {
-            out[n++] = VOP2(0x19u, 55, 55, 14);
-            out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
-        }
+        out[n++] = 0xdc710000u; out[n++] = ((uint32_t)(3 + t) << 8) | 53u;
+        out[n++] = VOP2(0x19u, 55, 53, IMM(4)); out[n++] = VOP1(0x01u, 56, VGPR(54)); out[n++] = VOP2(0x1cu, 56, 56, IMM(0));
+        out[n++] = 0xdc710000u; out[n++] = ((uint32_t)(11 + t) << 8) | 55u;
+        if (t < 7) { out[n++] = VOP2(0x19u, 53, 53, 14); out[n++] = VOP2(0x1cu, 54, 54, IMM(0)); }
     }
     out[n++] = SOPP(0x0cu, 0);
     out[n++] = SOPP(0x01u, 0);

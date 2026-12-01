@@ -1336,14 +1336,14 @@ class GpuEngine:
         if self.engine == "llama31":
             msgs = req.get("messages") or [{"role": "user", "content": str(req.get("prompt", ""))}]
             ids = self.llama3_tok.format_chat(msgs)
-            if len(ids) > 3500:
-                ids = [self.llama3_tok.bos_id] + ids[-3499:]
+            if len(ids) > 7500:
+                ids = [self.llama3_tok.bos_id] + ids[-7499:]
             cmd = f"GEN_IDS {max_tokens} {temperature:.4f} {top_p:.4f} {top_k} {repeat_penalty:.4f} {seed} {','.join(map(str, ids))}\n"
         elif self.engine == "mistral7b":
             msgs = req.get("messages") or [{"role": "user", "content": str(req.get("prompt", ""))}]
             ids = self.mistral_tok.format_chat(msgs)
-            if len(ids) > 3500:
-                ids = [self.mistral_tok.bos_id] + ids[-3499:]
+            if len(ids) > 7500:
+                ids = [self.mistral_tok.bos_id] + ids[-7499:]
             cmd = f"GEN_IDS {max_tokens} {temperature:.4f} {top_p:.4f} {top_k} {repeat_penalty:.4f} {seed} {','.join(map(str, ids))}\n"
         elif self.engine == "qwen3":
             msgs = req.get("messages") or [{"role": "user", "content": str(req.get("prompt", ""))}]

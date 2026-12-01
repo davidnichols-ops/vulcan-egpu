@@ -2,7 +2,7 @@
 
 **Vulcan** unlocks unsupported **AMD Radeon RX 470 / RX 570 / RX 580 (Polaris 10 / `gfx803`, PCI `1002:67df`)** eGPUs over Thunderbolt 3/4 on **Apple Silicon macOS** — with **zero kernel extensions (`kext`)**, **zero macOS AMD graphics drivers**, and **zero third-party dependencies**.
 
-It turns a $50 2016 GPU into a **168.9 GB/s GDDR5, 1.15 TFLOP/s** bare-metal compute accelerator that runs **Llama-3.1-8B**, **Mistral-7B**, and **Qwen3-4B** entirely in the card's dedicated 8 GiB VRAM — consuming **~0 MiB of host Mac RAM** — while serving a live chat UI and an **OpenAI-compatible `/v1` API**.
+It turns a $50 2016 GPU into a **170.7 GB/s GDDR5, 1.63 TFLOP/s** bare-metal compute accelerator that runs **Llama-3.1-8B at 22.1 tok/s** and **Mistral-7B at 23.3 tok/s** (with **100+ tok/s** batched prefill and **8,192-token FP16 FlashAttention KV cache**) entirely in the card's dedicated 8 GiB VRAM — consuming **~0 MiB of host Mac RAM** — while serving a live chat UI and an **OpenAI-compatible `/v1` API**.
 
 > Hardware deep-dive: **[Breaking the Thunderbolt Tax — Experiment Report](experiment/REPORT.md)** · Full installation guide: **[docs/SETUP.md](docs/SETUP.md)**
 
@@ -12,14 +12,15 @@ It turns a $50 2016 GPU into a **168.9 GB/s GDDR5, 1.15 TFLOP/s** bare-metal com
 
 | Workload (RX 470 @ 1126 MHz SCLK / 1750 MHz MCLK) | Measured Performance | Notes |
 |---|---|---|
-| **Raw GDDR5 Streaming Bandwidth** (`vulcan-bw`) | **168.9 GB/s** | 256 MiB coalesced `flat_load_dwordx4` (exceeds M4 Air's ~120 GB/s unified bus) |
-| **Batched LDS Q4_K GEMM Prefill** (`SH_GEMM8_Q4KM`) | **1.156 TFLOP/s** | 256-thread bank-conflict-free LDS tile (`6.45×` faster than batch-1 prefill) |
-| **Llama-3.1-8B-Instruct** (`Q4_K_M`, 5.30 GiB VRAM) | **67.8 tok/s** prefill · **11.0 tok/s** decode | 4,096-token GPU KV cache, `max\|GPU-CPU\| = 0.00008`, `0.08 ms` TB overhead |
-| **Mistral-7B-Instruct-v0.2** (`Q4_K_M`, 4.68 GiB VRAM) | **73.7 tok/s** prefill · **11.6–12.1 tok/s** decode | 4,096-token GPU KV cache + prefix reuse, `max\|GPU-CPU\| = 0.00006` |
+| **Raw GDDR5 Streaming Bandwidth** (`vulcan-bw`) | **170.7 GB/s** peak (`164.5 GB/s` avg) | 256 MiB coalesced `flat_load_dwordx4` (exceeds M4 Air's ~120 GB/s unified bus) |
+| **64-Lane Burst Q8_0 / Q4_K Decode GEMV** | **146.8 GB/s** (`Q8_0`) · **124.5 GB/s** (`Q4_K`) | 4-row reuse + double-buffered `x` prefetch + `v_cvt_f32_ubyte0..3` (86% of GDDR5 peak) |
+| **Batched 2-Row LDS Q4_K Prefill GEMM** | **1.628 TFLOP/s** | 32 rows/WG, hoisted DPP8 LDS `sum_x`, bank-conflict-free 17 KiB LDS tile |
+| **Llama-3.1-8B-Instruct** (`Q4_K_M`, 5.30 GiB VRAM) | **100.1 tok/s** prefill · **22.14 tok/s** decode | 8,192-tok FP16 FlashAttention KV, **6.1 s** parallel load, `118.7 GB/s` eff. BW |
+| **Mistral-7B-Instruct-v0.2** (`Q4_K_M`, 4.68 GiB VRAM) | **100.2 tok/s** prefill · **23.33 tok/s** decode | 8,192-tok FP16 FlashAttention KV + prefix reuse, **7.0 s** parallel load |
 | **Qwen3-4B** (`Q4_0 + Q8_0`, 2.34 GiB VRAM) | **33.32 tok/s** decode | `7.75×` faster than 8-core M4 CPU (`max\|GPU-CPU\| = 0.00004`) |
 | **stories15M** (`FP32`, 58 MiB VRAM) | **1,445.5 tok/s** (`0.69 ms/tok`) | 1-doorbell full-GPU execution, `0` VM faults |
-| **SDMA0 Host RAM → GDDR5 DMA** | **1,919 MB/s** sustained | Zero-copy Apple DART IOMMU shared memory (`PTE = 0x77`) |
-| **Thunderbolt Per-Token Control Overhead** | **0.06–0.08 ms / token (<0.21%)** | Entire 32/36-layer forward pass triggered by ONE 4-byte MMIO doorbell write |
+| **SDMA0 Host RAM ↔ GDDR5 DMA** | **1,934 MB/s** up · **1,888 MB/s** down | Zero-copy Apple DART IOMMU shared memory (`PTE = 0x77`) |
+| **Thunderbolt Per-Token Control Overhead** | **0.057–0.073 ms / token (<0.16%)** | Entire 32/36-layer forward pass triggered by ONE 4-byte MMIO doorbell write |
 
 ---
 
