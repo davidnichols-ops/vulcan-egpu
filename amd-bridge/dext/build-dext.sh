@@ -12,7 +12,18 @@ ARCH="${ARCH:-arm64e}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 PROFILE="${PROFILE:-}"
 
-SDK="$(xcrun --sdk driverkit --show-sdk-path)"
+if ! SDK="$(xcrun --sdk driverkit --show-sdk-path 2>/dev/null)"; then
+    cat >&2 <<'EOF'
+ERROR: Apple DriverKit SDK not found.
+
+Command Line Tools alone do not include DriverKit.sdk or `iig`.
+You need the full Xcode.app installed and selected:
+  1. Install Xcode from the Mac App Store or developer.apple.com (~10+ GB).
+  2. Run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+  3. Re-run this script.
+EOF
+    exit 1
+fi
 IIG="$(xcrun --sdk driverkit -f iig)"
 CLANG="$(xcrun --sdk driverkit -f clang++)"
 DRIVERKIT_LIBS="$SDK/System/DriverKit/System/Library/Frameworks"

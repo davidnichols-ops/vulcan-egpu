@@ -3,6 +3,7 @@
 //
 // Zero external dependencies beyond macOS IOKit + CoreFoundation:
 //   clang -O3 -Iinclude my_app.c -framework IOKit -framework CoreFoundation -o my_app
+//   codesign --force --sign - --entitlements amd-bridge/host/VulcanAMDBridge.entitlements.plist my_app
 //
 // Environment variables:
 //   VULCAN_DEXT_BUNDLE_ID  Override the DriverKit service CFBundleIdentifier

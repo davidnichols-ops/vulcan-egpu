@@ -2,8 +2,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP="$ROOT/dist/VulcanAMDBridge.app"
-EXE="$APP/Contents/MacOS/VulcanAMDBridge"
+BUILT_APP="$ROOT/dist/VulcanAMDBridge.app"
+INSTALLED_APP="/Applications/VulcanAMDBridge.app"
+EXE="$INSTALLED_APP/Contents/MacOS/VulcanAMDBridge"
 EVIDENCE_DIR="$ROOT/evidence/local-dev"
 mkdir -p "$EVIDENCE_DIR"
 
@@ -15,24 +16,50 @@ echo '=== Building fresh ad-hoc local-development package ==='
 if ! csrutil status 2>/dev/null | grep -q 'disabled'; then
     cat >&2 <<'EOF'
 
-SIP is still enabled. This local-development DEXT cannot activate yet.
+SIP is still enabled. This ad-hoc local-development DEXT cannot activate yet.
 
-Apple Silicon recovery steps:
+Apple Silicon Recovery steps (one reboot if you set both now):
   1. Shut down the Mac completely.
   2. Press and hold the power button until "Loading startup options" appears.
   3. Choose Options -> Continue and authenticate as an administrator.
   4. Open Utilities -> Terminal.
-  5. Run: csrutil disable
+  5. Run both:
+       csrutil disable
+       nvram boot-args="amfi_get_out_of_my_way=1"
   6. Restart normally.
   7. Re-run this script.
 
-Re-enable SIP after the experiment with csrutil enable from the same recovery Terminal.
+Note: Disabling SIP puts this macOS volume into Permissive Security, which blocks
+FairPlay-encrypted Mac App Store / iOS apps (normal .dmg / Homebrew apps still work).
+See docs/SETUP.md for workarounds (dual APFS volume, .dmg/Homebrew, or paid signing)
+and exact steps to revert everything cleanly.
+EOF
+    exit 1
+fi
+
+if ! nvram boot-args 2>/dev/null | grep -q 'amfi_get_out_of_my_way=1'; then
+    cat >&2 <<'EOF'
+
+SIP is disabled, but NVRAM boot-args does not contain amfi_get_out_of_my_way=1.
+Ad-hoc DriverKit extensions with restricted PCI entitlements require AMFI dev mode.
+
+Run this in Terminal (preserving any existing boot-args you may have), then reboot:
+  CURRENT="$(nvram boot-args 2>/dev/null | cut -f2- || true)"
+  sudo nvram boot-args="${CURRENT:+$CURRENT }amfi_get_out_of_my_way=1"
+
+Then reboot and re-run this script.
 EOF
     exit 1
 fi
 
 echo '=== Running preflight ==='
 ./scripts/preflight-local-dev.sh
+
+echo "=== Installing $INSTALLED_APP ==="
+if ! (rm -rf "$INSTALLED_APP" 2>/dev/null && cp -R "$BUILT_APP" "$INSTALLED_APP" 2>/dev/null); then
+    sudo rm -rf "$INSTALLED_APP"
+    sudo cp -R "$BUILT_APP" "$INSTALLED_APP"
+fi
 
 echo '=== Enabling system-extension developer mode ==='
 if ! systemextensionsctl developer on 2>"$EVIDENCE_DIR/developer-mode.err"; then

@@ -2,14 +2,19 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP="$ROOT/dist/VulcanAMDBridge.app"
+DEXT_BUNDLE_ID="${VULCAN_DEXT_BUNDLE_ID:-com.davidnicholsops.vulcan.amdrx580}"
+if [[ -x "/Applications/VulcanAMDBridge.app/Contents/MacOS/VulcanAMDBridge" ]]; then
+    APP="/Applications/VulcanAMDBridge.app"
+else
+    APP="$ROOT/dist/VulcanAMDBridge.app"
+fi
 EXE="$APP/Contents/MacOS/VulcanAMDBridge"
 
 printf '%s\n' '=== systemextensionsctl entries ==='
-systemextensionsctl list 2>&1 | grep -i -E 'vulcan|amdrx580' || echo 'no VULCAN system extension entry found'
+systemextensionsctl list 2>&1 | grep -i -E "vulcan|amdrx580|$DEXT_BUNDLE_ID" || echo 'no VULCAN system extension entry found'
 
 printf '\n%s\n' '=== IORegistry entries ==='
-ioreg -r -w0 2>/dev/null | grep -i -E 'AMDRX580|com\.davidnicholsops\.vulcan\.amdrx580' | head -30 || echo 'no AMDRX580 registry service found'
+ioreg -r -w0 2>/dev/null | grep -i -E "AMDRX580|$DEXT_BUNDLE_ID" | head -30 || echo 'no AMDRX580 registry service found'
 
 printf '\n%s\n' '=== host status ==='
 if [[ -x "$EXE" ]]; then

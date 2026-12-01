@@ -12,11 +12,14 @@
 #   make audit           Check repo hygiene (zero personal paths, firmware hashes, syntax)
 #   make clean           Remove compiled C binaries
 
-CC           := clang
-CFLAGS       := -O3 -Wall -Wextra -Wno-unused-function
-FRAMEWORKS   := -framework IOKit -framework CoreFoundation -lm
-ENTITLEMENTS := amd-bridge/host/VulcanAMDBridge.entitlements.plist
-SIGN         := codesign --force --sign - --entitlements $(ENTITLEMENTS)
+CC            := clang
+CFLAGS        := -O3 -Wall -Wextra -Wno-unused-function
+FRAMEWORKS    := -framework IOKit -framework CoreFoundation -lm
+ENTITLEMENTS  := amd-bridge/host/VulcanAMDBridge.entitlements.plist
+SIGN_IDENTITY ?= -
+SIGN          := codesign --force --sign "$(SIGN_IDENTITY)" --entitlements $(ENTITLEMENTS)
+ENGINE        ?= llama31
+MODEL         ?=
 
 TOOLS_DIR    := amd-bridge/tools
 TOOLS        := \
@@ -89,7 +92,7 @@ verify: tools examples
 	@./$(TOOLS_DIR)/vulcan-bw
 
 chat: tools
-	@python3 $(TOOLS_DIR)/vulcan-chat.py --open
+	@python3 $(TOOLS_DIR)/vulcan-chat.py --engine $(ENGINE) $(if $(MODEL),--model "$(MODEL)",) --open
 
 bench: tools
 	@python3 experiment/run-experiment.py

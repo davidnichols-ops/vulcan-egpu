@@ -2,8 +2,9 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEXT_BUNDLE_ID="${DEXT_BUNDLE_ID:-${VULCAN_DEXT_BUNDLE_ID:-com.davidnicholsops.vulcan.amdrx580}}"
 APP="$ROOT/dist/VulcanAMDBridge.app"
-DEXT="$APP/Contents/Library/SystemExtensions/com.davidnicholsops.vulcan.amdrx580.dext"
+DEXT="$APP/Contents/Library/SystemExtensions/$DEXT_BUNDLE_ID.dext"
 failures=0
 
 pass() { printf 'PASS  %s\n' "$1"; }
@@ -21,7 +22,7 @@ fi
 if nvram boot-args 2>/dev/null | grep -q 'amfi_get_out_of_my_way=1'; then
     pass 'AMFI development boot argument is present'
 else
-    fail 'boot-args lacks amfi_get_out_of_my_way=1'
+    fail 'boot-args lacks amfi_get_out_of_my_way=1 (run: sudo nvram boot-args="amfi_get_out_of_my_way=1" and reboot — see docs/SETUP.md)'
 fi
 
 if ioreg -r -c IOPCIDevice -w0 2>/dev/null | grep -q 'df670000'; then

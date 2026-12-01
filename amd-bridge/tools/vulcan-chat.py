@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Vulcan Studio — Local macOS live inference chat UI & OpenAI-compatible API
-backed by an AMD Radeon RX 470 8GB eGPU running native bare-metal GCN3 (gfx803)
-shaders over Thunderbolt 3 on Apple Silicon.
+backed by an AMD Polaris 10 (RX 470/480/570/580) eGPU running native bare-metal
+GCN3 (gfx803) shaders over Thunderbolt 3/4 on Apple Silicon.
 
 Supports:
-  --engine llama31     (default) Llama-3.1-8B Q4_K_M GGUF (batched LDS prefill, 4K KV cache)
-  --engine mistral7b   Mistral-7B-Instruct-v0.2 Q4_K_M GGUF (batched LDS prefill, 4K KV cache)
-  --engine qwen3       Qwen3-4B Q4_0+Q8_0 GGUF (~33 tok/s, Thinking toggle)
+  --engine llama31     (default) Llama-3.1-8B Q4_K_M/Q4_0 GGUF (batched LDS prefill, 8K FP16 FlashAttention KV)
+  --engine mistral7b   Mistral-7B-Instruct-v0.2 Q4_K_M/Q4_0 GGUF (batched LDS prefill, 8K FP16 FlashAttention KV)
+  --engine qwen3       Qwen3-4B Q4_0/Q4_1 GGUF (~33 tok/s, Thinking toggle)
   --engine stories15m  stories15M FP32 (~1,445 tok/s, TinyStories completion)
 
 Endpoints:
@@ -1706,6 +1706,40 @@ def main():
 
     defaults = {"llama31": DEFAULT_LLAMA31, "mistral7b": DEFAULT_MISTRAL, "qwen3": DEFAULT_QWEN, "stories15m": DEFAULT_STORIES}
     model = args.model or defaults[args.engine]
+    if not model.exists():
+        hints = {
+            "llama31": (
+                "Supported quants: Q4_K_M, Q4_0, Q6_K (requires 8 GB VRAM card).\n"
+                "  Example (abliterated Heretic build tested in Vulcan benchmarks):\n"
+                "    hf download mradermacher/gpt-4o-distil-Llama-3.1-8B-Instruct-PaperWitch-heresy-GGUF \\\n"
+                "      gpt-4o-distil-Llama-3.1-8B-Instruct-PaperWitch-heresy.Q4_K_M.gguf --local-dir amd-bridge/models\n"
+                "  Or pass any standard Llama-3.1-8B Q4_K_M GGUF via:\n"
+                "    python3 amd-bridge/tools/vulcan-chat.py --engine llama31 --model /path/to/model.Q4_K_M.gguf --open"
+            ),
+            "mistral7b": (
+                "Supported quants: Q4_K_M, Q4_0, Q6_K (requires 8 GB VRAM card).\n"
+                "  Pass any Mistral-7B-Instruct-v0.2 Q4_K_M GGUF via:\n"
+                "    python3 amd-bridge/tools/vulcan-chat.py --engine mistral7b --model /path/to/model.Q4_K_M.gguf --open"
+            ),
+            "qwen3": (
+                "Supported quants: Q4_0 or Q4_1 ONLY (NOT Q4_K_M! Fits on 4 GB and 8 GB cards).\n"
+                "  Example:\n"
+                "    python3 amd-bridge/tools/vulcan-chat.py --engine qwen3 --model /path/to/Qwen3-4B-Q4_0.gguf --open"
+            ),
+            "stories15m": (
+                "Needs llama2.c stories15M.bin + tokenizer.bin in amd-bridge/models/.\n"
+                "  See docs/SETUP.md Section 5 for download commands."
+            ),
+        }
+        print(f"ERROR: Model file not found: {model}\n", file=sys.stderr)
+        print(f"Models are not bundled in git. For --engine {args.engine}:", file=sys.stderr)
+        print(f"  {hints[args.engine]}\n", file=sys.stderr)
+        print("See docs/SETUP.md Section 5 for full model download commands.", file=sys.stderr)
+        sys.exit(1)
+    if args.engine == "stories15m" and not args.tokenizer.exists():
+        print(f"ERROR: Tokenizer file not found: {args.tokenizer}", file=sys.stderr)
+        print("Download tokenizer.bin into amd-bridge/models/ or pass --tokenizer /path/to/tokenizer.bin", file=sys.stderr)
+        sys.exit(1)
     engine = GpuEngine(args.engine, model, args.tokenizer)
     url = f"http://{args.host}:{args.port}"
     print(f"\nVulcan Studio ({args.engine}: {model.name}) ready at {url}", flush=True)

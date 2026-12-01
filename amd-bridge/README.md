@@ -1,4 +1,7 @@
-# AMD Bridge — Science Project
+# AMD Bridge — Historical Bring-Up Devlog (Phases 1–3)
+
+> **Looking to install or use Vulcan?** Start with the top-level **[README.md](../README.md)** and **[docs/SETUP.md](../docs/SETUP.md)**.
+> The notes below are the original chronological hardware bring-up log from early Phase 1–3 development (preserved for DriverKit / PCIe / reset-proof reference). All phases through full bare-metal LLM inference are now complete.
 
 ## Goal
 Bridge an AMD RX 580 (Polaris 20, device 0x67DF) connected via Thunderbolt eGPU
@@ -55,9 +58,6 @@ Resizable BAR, ATS, PRI, PASID, MSI, AER, L1 PM substates, VSEC
 - Build minimal driver that maps BAR5 and reads GRBM_STATUS
 - Replicate GPU power-up sequence
 - Submit first compute kernel via AQL
-
-## Contact
-David Nichols — david.nichols.ops@gmail.com
 
 ## Project Structure
 - `Sources/amd-probe/main.swift` — Phase 1 user-space probe tool
@@ -116,8 +116,7 @@ Steps:
 
 1. Sign in to Xcode → Settings → Accounts with the paid Apple Developer
    account.
-2. Register this Mac if Xcode does not do it automatically. Hardware UUID:
-   `755260D4-7638-5BB1-B43D-18890E39866A`.
+2. Register your Mac in the Apple Developer portal if Xcode does not do it automatically.
 3. Open `VulcanAMDBridge.xcodeproj` in Xcode.
 4. Build with the helper, substituting the paid team ID:
 

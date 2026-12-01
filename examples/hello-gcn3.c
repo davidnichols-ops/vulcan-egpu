@@ -8,9 +8,10 @@
 //   4. Wait for the coherent Host-RAM fence (zero MMIO polling)
 //   5. Download C[] via SDMA0 and verify bit-exact accuracy against the CPU
 //
-// Build:
+// Build & sign (macOS requires the DriverKit userclient entitlement to open the GPU):
 //   clang -O3 -Iinclude examples/hello-gcn3.c -framework IOKit -framework CoreFoundation -o examples/hello-gcn3
-// Run (after ./scripts/vulcan-unlock.sh):
+//   codesign --force --sign - --entitlements amd-bridge/host/VulcanAMDBridge.entitlements.plist examples/hello-gcn3
+// Run (after make unlock):
 //   ./examples/hello-gcn3
 
 #include <stdio.h>

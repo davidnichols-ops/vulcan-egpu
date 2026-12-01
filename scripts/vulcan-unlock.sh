@@ -41,7 +41,9 @@ echo "================================================================"
 
 # 1. Verify DriverKit bridge app is installed and responding
 if [[ ! -x "$APP" ]]; then
-  echo "ERROR: $APP not found. Build and install VulcanAMDBridge.app first (see README.md)." >&2
+  echo "ERROR: $APP not found." >&2
+  echo "Install and activate the DriverKit bridge first (see docs/SETUP.md):" >&2
+  echo "  ./amd-bridge/scripts/activate-local-dev.sh" >&2
   exit 1
 fi
 echo "[1/7] Checking DriverKit PCIe bridge (re-enabling MSE/BME if waking from sleep)..."
@@ -125,7 +127,7 @@ echo "[7/7] Verifying live GDDR5 streaming bandwidth & GPU health..."
 echo ""
 echo "VULCAN UNLOCK COMPLETE. Ready for bare-metal GCN3 compute & live LLM inference!"
 echo "  libvulcan SAXPY Proof:  make verify"
-echo "  Vulcan Studio & API:    python3 $TOOLS/vulcan-chat.py --open"
-echo "  Mistral-7B Chat:        python3 $TOOLS/vulcan-chat.py --engine mistral7b --open"
-echo "  Qwen3-4B Chat:          python3 $TOOLS/vulcan-chat.py --engine qwen3 --open"
+echo "  Llama-3.1-8B Chat/API:  python3 $TOOLS/vulcan-chat.py --engine llama31 --model /path/to/model.Q4_K_M.gguf --open"
+echo "  Mistral-7B Chat/API:    python3 $TOOLS/vulcan-chat.py --engine mistral7b --model /path/to/model.Q4_K_M.gguf --open"
+echo "  Qwen3-4B Chat/API:      python3 $TOOLS/vulcan-chat.py --engine qwen3 --model /path/to/Qwen3-4B-Q4_0.gguf --open"
 echo "  Full Experiment Suite:  python3 $ROOT/experiment/run-experiment.py"
