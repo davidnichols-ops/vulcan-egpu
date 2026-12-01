@@ -1,0 +1,50 @@
+# Build outputs & Apple bundles
+amd-bridge/build/
+amd-bridge/dist/
+amd-bridge/dext/build/
+amd-bridge/dext/*.dext/
+amd-bridge/dext/activate-dext
+amd-bridge/dext/.build-version-counter
+amd-bridge/kext/*.kext/
+amd-bridge/kext/*.o
+amd-bridge/kext/*.tmp
+amd-bridge/VulcanAMDBridge.xcodeproj/
+*.o
+*.o.tmp
+*.dSYM/
+
+# Compiled C tools & examples
+amd-bridge/tools/atom-cmd
+amd-bridge/tools/atom-hw
+amd-bridge/tools/atom-test
+amd-bridge/tools/dump-rom
+amd-bridge/tools/vulcan-bw
+amd-bridge/tools/vulcan-llama
+amd-bridge/tools/vulcan-mistral
+amd-bridge/tools/vulcan-qwen
+examples/hello-gcn3
+
+# Proprietary AMD microcode blobs & card-specific SPI VBIOS dumps
+# (Fetched reproducibly via ./scripts/fetch-firmware.sh from linux-firmware)
+amd-bridge/firmware/amdgpu/*.bin
+amd-bridge/firmware/LICENSE.amdgpu
+amd-bridge/vbios*.bin
+amd-bridge/data/*.bin
+
+# Downloaded LLM weights & tokenizers
+amd-bridge/models/*.gguf
+amd-bridge/models/*.bin
+*.gguf
+
+# Machine-specific runtime hardware logs & probe evidence
+evidence/
+amd-bridge/evidence/
+logs/
+
+# OS, Python & editor files
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+*.swp
+.vscode/

@@ -1,0 +1,982 @@
+{
+  "schema": "vulcan.polaris-init-model.v1",
+  "purpose": "Linux v6.6 amdgpu Polaris10 initialization reference model for a bare-metal DriverKit implementation. This is a phased dependency model, not permission to blindly replay every write.",
+  "linux_reference": {
+    "version": "v6.6",
+    "base_url": "https://raw.githubusercontent.com/torvalds/linux/v6.6/",
+    "local_sources_cached_under": "/tmp/vulcan-linux (ephemeral; generated facts are captured here)",
+    "primary_sources": [
+      "drivers/gpu/drm/amd/amdgpu/amdgpu_device.c",
+      "drivers/gpu/drm/amd/amdgpu/vi.c",
+      "drivers/gpu/drm/amd/amdgpu/gmc_v8_0.c",
+      "drivers/gpu/drm/amd/amdgpu/gfx_v8_0.c",
+      "drivers/gpu/drm/amd/amdgpu/sdma_v3_0.c",
+      "drivers/gpu/drm/amd/amdgpu/tonga_ih.c",
+      "drivers/gpu/drm/amd/pm/powerplay/smumgr/polaris10_smumgr.c",
+      "drivers/gpu/drm/amd/pm/powerplay/smumgr/smu7_smumgr.c",
+      "drivers/gpu/drm/amd/pm/powerplay/hwmgr/smu7_hwmgr.c",
+      "drivers/gpu/drm/amd/amdgpu/amdgpu_dpm.c",
+      "drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.c"
+    ]
+  },
+  "device_binding": {
+    "pci_vendor_device": "0x67df1002",
+    "vendor_id": "0x1002",
+    "device_id": "0x67df",
+    "observed_revision": "0xcf",
+    "asic_type": "CHIP_POLARIS10",
+    "gfx_ip_from_vbios": "8.1",
+    "compute_units_from_vbios": 36,
+    "vram_bytes_from_vbios": 4294967296,
+    "kicker_variant": false,
+    "mc_firmware": "amdgpu/polaris10_mc.bin",
+    "smu_firmware": "amdgpu/polaris10_smc.bin",
+    "notes": [
+      "Revision 0xcf does not use polaris10_k_smc.bin or polaris10_k2_smc.bin.",
+      "The ROM carries MC microcode, but Linux still loads polaris10_mc.bin through the MC sequencer; use the external blob as source of truth initially."
+    ]
+  },
+  "global_conventions": {
+    "mmio_space": "BAR5 memory index 2, size 256 KiB. Linux mm* constants are dword register indices; byte offset = index * 4.",
+    "smc_indirect_space": "SMC indirect registers use ix* indices through SMC_IND_INDEX_11/SMC_IND_DATA_11. Do not multiply ix values by four.",
+    "register_write_semantics": "Linux register sequences are triples (register, and_mask, or_mask). If and_mask == 0xffffffff Linux writes or_mask directly. Otherwise VI-generation semantics are r = (r & ~and_mask) | or_mask; unlike newer AI-family code, or_mask is not masked down.",
+    "irq_policy": "Linux initializes interrupt hardware early, but VULCAN milestones can poll completion initially. MSI/X is not required for first ring execution.",
+    "virtualization": "Model assumes bare-metal/non-VF path (hwmgr->not_vf true).",
+    "firmware_staging": "Bare-metal direct load stages all GFX/SDMA firmware images in a GTT/system-memory firmware buffer. The SMU receives DRAM addresses and loads RLC/CP/SDMA microcode itself.",
+    "atom_policy": "Do not execute x86 BIOS code. Use parsed ATOM data tables for clocks, VRAM, voltage, PowerPlay and firmware metadata."
+  },
+  "host_prerequisites": {
+    "completed_project_tasks": [
+      {
+        "task": "VULCAN-01",
+        "evidence": "evidence/control/control-channel-proof.json",
+        "meaning": "safe BAR5 read/write/masked-write proof passed"
+      },
+      {
+        "task": "VULCAN-02",
+        "evidence": "evidence/control/pcie-baseline-decision.json",
+        "meaning": "D0 power, x4/8GT/s stable link, bus-master enabled deliberately"
+      },
+      {
+        "task": "VULCAN-03",
+        "evidence": "evidence/firmware/guard-firmware-inventory.json",
+        "meaning": "required firmware blobs are present and hashed"
+      },
+      {
+        "task": "VULCAN-04",
+        "evidence": "evidence/vbios/guard-vbios-atom-inventory.json",
+        "meaning": "ATOM data tables parsed into evidence/vbios/atom-tables.json"
+      }
+    ],
+    "blocking_dependency_for_next_task": "VULCAN-06 DMA/GTT memory allocator must exist before SMU firmware table staging and ring buffers can be implemented."
+  },
+  "ip_block_order_for_polaris10": [
+    {
+      "order": 1,
+      "block": "AMDGPU_IP_BLOCK_TYPE_COMMON",
+      "implementation": "vi.c",
+      "hw_init_timing": "immediate during first device loop"
+    },
+    {
+      "order": 2,
+      "block": "AMDGPU_IP_BLOCK_TYPE_GMC",
+      "implementation": "gmc_v8_1 funcs backed by gmc_v8_0.c",
+      "hw_init_timing": "immediate during first device loop after scratch register init"
+    },
+    {
+      "order": 3,
+      "block": "AMDGPU_IP_BLOCK_TYPE_IH",
+      "implementation": "tonga_ih.c",
+      "hw_init_timing": "deferred phase 1 before firmware loading"
+    },
+    {
+      "order": 4,
+      "block": "AMDGPU_IP_BLOCK_TYPE_GFX",
+      "implementation": "gfx_v8_0.c",
+      "hw_init_timing": "deferred phase 2 after SMU firmware load"
+    },
+    {
+      "order": 5,
+      "block": "AMDGPU_IP_BLOCK_TYPE_SDMA",
+      "implementation": "sdma_v3_1 selection; v3.0/v3.1 generation family",
+      "hw_init_timing": "deferred phase 2 after SMU firmware load"
+    },
+    {
+      "order": 6,
+      "block": "AMDGPU_IP_BLOCK_TYPE_POWERPLAY",
+      "implementation": "amd_powerplay.c + polaris10_smumgr.c + smu7_hwmgr.c",
+      "hw_init_timing": "deferred phase 2; SMU firmware itself is loaded earlier by amdgpu_pm_load_smu_firmware"
+    },
+    {
+      "order": 7,
+      "block": "display/uvd/vce",
+      "implementation": "dce_v11_2.c, uvd_v6_3.c, vce_v3_4.c",
+      "hw_init_timing": "deferred phase 2; out of scope for compute milestones"
+    }
+  ],
+  "phases": [
+    {
+      "id": "P0",
+      "name": "pci_mmio_and_identity",
+      "status": "implemented_in_vulcan",
+      "goal": "Attach IOPCIDevice, expose BAR0/BAR2/BAR5, verify Polaris identity and establish observability.",
+      "operations": [
+        "read PCI vendor/device/class/revision",
+        "enumerate BAR sizes",
+        "read GRBM_STATUS/GRBM_STATUS2/SRBM_STATUS",
+        "enable PCI memory decoding and bus mastering deliberately"
+      ],
+      "success_evidence": [
+        "probe exits zero",
+        "control-channel proof passes",
+        "PCI baseline evidence records D0 and bus-master enabled"
+      ],
+      "failure_policy": "stop before any hardware initialization write"
+    },
+    {
+      "id": "P1",
+      "name": "atom_static_inputs",
+      "status": "implemented_as_evidence",
+      "goal": "Parse card-specific constants before writing initialization logic.",
+      "operations": [
+        "parse master data table",
+        "decode FirmwareInfo, GFX_Info, PowerPlayInfo, VRAM_Info, MC_InitParameter",
+        "treat ATOM command tables as inventory only until bytecode is needed"
+      ],
+      "card_facts": {
+        "sclk_mhz": [
+          300,
+          526,
+          671,
+          816,
+          957,
+          1045,
+          1138,
+          1226
+        ],
+        "mclk_mhz": [
+          300,
+          1750
+        ],
+        "memory": "4096 MiB GDDR5 Hynix H5GC4H24AJR",
+        "boot_vddc_mv": 900,
+        "boot_vddci_mv": 850
+      },
+      "success_evidence": [
+        "atom-tables.json validation ok"
+      ],
+      "failure_policy": "never invent card-specific clocks/voltages"
+    },
+    {
+      "id": "P2",
+      "name": "sw_model_and_allocations",
+      "status": "reference_only_next_implementation",
+      "goal": "Create driver-side objects and allocations without executing hardware.",
+      "operations": [
+        "derive GFX topology from ATOM GFX_Info rather than hardcoding shader engine counts",
+        "record MC arb ram configuration and memory row size",
+        "choose 40-bit DMA addressing consistent with Linux VI generation",
+        "create DMA/GTT allocator and firmware staging buffer through IOBufferMemoryDescriptor + IODMACommand",
+        "allocate IH ring only if interrupts are implemented; skip initially for polling milestones",
+        "allocate GFX ring memory, read-pointer memory, write-pointer polling memory, doorbell aperture backing, and MQD memory"
+      ],
+      "linux_equivalent": "sw_init pass over all IP blocks plus amdgpu_ucode_create_bo",
+      "success_evidence": [
+        "host-visible DMA buffers have device DMA addresses and teardown works"
+      ],
+      "failure_policy": "do not start SMU or GFX before DMA address translation is proven"
+    },
+    {
+      "id": "P3",
+      "name": "common_and_gmc_memory_controller",
+      "status": "reference_only_hardware_mutation_required",
+      "goal": "Make VRAM and system apertures coherent; train memory controller.",
+      "operations": [
+        "apply GMC Polaris10 golden register sequence",
+        "initialize HDP host path/coherency and enable framebuffer access in BIF_FB_EN after aperture setup",
+        "derive vram width/channels from MC_ARB_RAMCFG or fallback MC_SHARED_CHMAP",
+        "program MC_VM_FB_LOCATION, MC_VM_AGP_BASE/TOP/BOT, MC_VM_SYSTEM_APERTURE_LOW/HIGH/DEFAULT",
+        "disable VM L1/L2 translation during early setup, then program context aperture and fault default state",
+        "run polaris10 MC microcode load sequence through MC sequencer",
+        "re-enable framebuffer/CPU aperture access and validate VRAM aperture with a benign read/write pattern"
+      ],
+      "mc_microcode_sequence": [
+        "read MC_SEQ_MISC0 and clear bit 6 (0x40)",
+        "write IO debug register pairs through MC_SEQ_IO_DEBUG_INDEX and MC_SEQ_IO_DEBUG_DATA",
+        "write MC_SEQ_SUP_CNTL = 8\nwrite MC_SEQ_SUP_CNTL = 10",
+        "stream firmware dwords to MC_SEQ_SUP_PGM",
+        "write MC_SEQ_SUP_CNTL = 8\nwrite MC_SEQ_SUP_CNTL = 4\nwrite MC_SEQ_SUP_CNTL = 1",
+        "poll MC_SEQ_MISC0 bit 7 (0x80) for training completion"
+      ],
+      "success_evidence": [
+        "VRAM write/readback through BAR0 aperture matches",
+        "CONFIG_MEMSIZE reports expected VRAM size"
+      ],
+      "failure_policy": "any MC sequencer timeout means stop; do not continue to SMU/GFX because memory addressing is untrustworthy"
+    },
+    {
+      "id": "P4",
+      "name": "interrupt_block_optional_early",
+      "status": "deferred_optional",
+      "goal": "Initialize Tonga interrupt helper if interrupts are desired.",
+      "operations": [
+        "allocate/reset IH ring",
+        "program IH base/read/write pointers",
+        "enable only needed interrupt sources"
+      ],
+      "success_evidence": [
+        "IH ring can be drained without fault"
+      ],
+      "failure_policy": "polling-first implementation may skip this phase entirely until stability work"
+    },
+    {
+      "id": "P5",
+      "name": "smu_power_management_boot",
+      "status": "reference_only_hardware_mutation_required",
+      "goal": "Boot the SMC/SMU so clocks, power and later firmware loading are controlled.",
+      "entry_conditions": [
+        "GMC memory controller operational",
+        "DMA/GTT firmware staging buffer available",
+        "polaris10_smc.bin inventory hash verified"
+      ],
+      "operations_non_protection_mode": [
+        "poll RCU_UC_EVENTS boot_seq_done != 0",
+        "write FIRMWARE_FLAGS = 0",
+        "set SMC_SYSCON_RESET_CNTL.rst_reg = 1",
+        "write SMC_IND_INDEX_11 = 0x20000 and enable AUTO_INCREMENT_IND_11",
+        "stream polaris10_smc.bin payload dwords verbatim through SMC_IND_DATA_11",
+        "disable AUTO_INCREMENT_IND_11",
+        "write jump instruction bytes E0 00 80 40 at SMC SRAM address 0 using big-endian byte packing",
+        "clear SMC_SYSCON_CLOCK_CNTL_0.ck_disable",
+        "clear SMC_SYSCON_RESET_CNTL.rst_reg",
+        "poll FIRMWARE_FLAGS.INTERRUPTS_ENABLED until set"
+      ],
+      "operations_after_boot": [
+        "read SMU firmware header SoftRegisters location from SMC SRAM at firmware header location plus SoftRegisters offset",
+        "clear UcodeLoadStatus in soft registers",
+        "send SMU DRAM high/low address messages for firmware payload staging buffer",
+        "send driver DRAM high/low address messages for SMU_DRAMData_TOC buffer",
+        "populate TOC entries for RLC_G, CP_CE, CP_PFP, CP_ME, CP_MEC, CP_MEC_JT1, CP_MEC_JT2, SDMA0, SDMA1 using firmware staging buffer GPU addresses",
+        "send PPSMC_MSG_LoadUcodes with RLC/CP/SDMA mask appropriate to non-Topaz Polaris",
+        "poll soft register UcodeLoadStatus until requested mask appears"
+      ],
+      "protection_mode_variant": "If SMU_FIRMWARE.SMU_MODE indicates protected mode, Linux instead uploads image, clears SMU_STATUS, starts clocks/reset, sends PPSMC_MSG_Test with parameter 0x20000, requires SMU_DONE and SMU_PASS, resets again, then waits for FIRMWARE_FLAGS.INTERRUPTS_ENABLED.",
+      "success_evidence": [
+        "SMC responds to message/response registers with response value 1",
+        "UcodeLoadStatus reports requested RLC/CP/SDMA masks"
+      ],
+      "failure_policy": "no GFX/CP work if SMU firmware does not boot; power/clock state is not trustworthy"
+    },
+    {
+      "id": "P6",
+      "name": "gfx_rlc_and_cp_bringup",
+      "status": "reference_only_hardware_mutation_required",
+      "goal": "Initialize graphics/compute blocks and create a controllable command processor path.",
+      "operations": [
+        "apply GFX Polaris10 golden settings then common golden registers in Linux order",
+        "program CG_ACLK_CNTL divider to 0x18 using SMC indirect access",
+        "program GB_ADDR_CONFIG/HDP_ADDR_CONFIG/DMIF_ADDR_CALC and tiling table",
+        "initialize SH_MEM memory type/base state for VMID 0 and later VMIDs",
+        "initialize compute/GDS VMID state",
+        "broadcast graphics register writes through GRBM_GFX_INDEX before pipeline/FIFO constants",
+        "stop RLC, pulse GRBM_SOFT_RESET.SOFT_RESET_RLC, initialize powergating state, start RLC",
+        "resume KIQ first, then legacy GFX ring, then KCQ compute queues",
+        "enable CP_ME_CNTL ME/PFP/CE halt bits only after firmware loaded; enable MEC blocks for compute queues",
+        "program ring base, read-pointer host address, write pointer, ring size/controls and doorbell mapping",
+        "first proof is ring NOP advancing the read pointer, not a shader"
+      ],
+      "legacy_gfx_ring_key_registers": [
+        "CP_RB0_BASE",
+        "CP_RB0_BASE_HI",
+        "CP_RB0_CNTL",
+        "CP_RB0_RPTR_ADDR",
+        "CP_RB0_RPTR_ADDR_HI",
+        "CP_RB0_WPTR",
+        "CP_RB_WPTR_DELAY",
+        "CP_RB_VMID"
+      ],
+      "success_evidence": [
+        "CP read pointer advances after NOP packets and doorbell write",
+        "a memory-write packet places a known magic value in host DMA memory"
+      ],
+      "failure_policy": "a ring timeout is a reset/recovery event, not a cue to add random writes"
+    },
+    {
+      "id": "P7",
+      "name": "compute_queue_mqd_path",
+      "status": "later_reference",
+      "goal": "Move from kernel-controlled legacy GFX ring to compute MQD/HQD queues.",
+      "operations": [
+        "initialize vi_mqd structure in memory",
+        "commit MQD register range",
+        "activate HQD through KIQ packets",
+        "use MEC doorbell range",
+        "implement EOP completion memory"
+      ],
+      "success_evidence": [
+        "compute queue executes minimal shader and writes result"
+      ],
+      "failure_policy": "do not expose public compute API until repeated submissions and recovery pass"
+    }
+  ],
+  "registers": {
+    "mmMC_SEQ_MISC0": {
+      "index": "0xa80",
+      "byte_offset": "0x2a00"
+    },
+    "mmMC_SEQ_IO_DEBUG_INDEX": {
+      "index": "0xa91",
+      "byte_offset": "0x2a44"
+    },
+    "mmMC_SEQ_IO_DEBUG_DATA": {
+      "index": "0xa92",
+      "byte_offset": "0x2a48"
+    },
+    "mmMC_SEQ_SUP_CNTL": {
+      "index": "0xa32",
+      "byte_offset": "0x28c8"
+    },
+    "mmMC_SEQ_SUP_PGM": {
+      "index": "0xa33",
+      "byte_offset": "0x28cc"
+    },
+    "mmMC_VM_FB_LOCATION": {
+      "index": "0x809",
+      "byte_offset": "0x2024"
+    },
+    "mmMC_VM_SYSTEM_APERTURE_LOW_ADDR": {
+      "index": "0x80d",
+      "byte_offset": "0x2034"
+    },
+    "mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR": {
+      "index": "0x80e",
+      "byte_offset": "0x2038"
+    },
+    "mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR": {
+      "index": "0x80f",
+      "byte_offset": "0x203c"
+    },
+    "mmMC_VM_AGP_BASE": {
+      "index": "0x80c",
+      "byte_offset": "0x2030"
+    },
+    "mmMC_VM_AGP_TOP": {
+      "index": "0x80a",
+      "byte_offset": "0x2028"
+    },
+    "mmMC_VM_AGP_BOT": {
+      "index": "0x80b",
+      "byte_offset": "0x202c"
+    },
+    "mmBIF_FB_EN": {
+      "index": "0x1524",
+      "byte_offset": "0x5490"
+    },
+    "mmMC_VM_MX_L1_TLB_CNTL": {
+      "index": "0x819",
+      "byte_offset": "0x2064"
+    },
+    "mmVM_L2_CNTL": {
+      "index": "0x500",
+      "byte_offset": "0x1400"
+    },
+    "mmVM_L2_CNTL2": {
+      "index": "0x501",
+      "byte_offset": "0x1404"
+    },
+    "mmVM_L2_CNTL3": {
+      "index": "0x502",
+      "byte_offset": "0x1408"
+    },
+    "mmVM_L2_CNTL4": {
+      "index": "0x578",
+      "byte_offset": "0x15e0"
+    },
+    "mmVM_CONTEXT0_PAGE_TABLE_START_ADDR": {
+      "index": "0x557",
+      "byte_offset": "0x155c"
+    },
+    "mmVM_CONTEXT0_PAGE_TABLE_END_ADDR": {
+      "index": "0x55f",
+      "byte_offset": "0x157c"
+    },
+    "mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR": {
+      "index": "0x54f",
+      "byte_offset": "0x153c"
+    },
+    "mmVM_CONTEXT0_PROTECTION_FAULT_DEFAULT_ADDR": {
+      "index": "0x546",
+      "byte_offset": "0x1518"
+    },
+    "mmVM_CONTEXT0_CNTL2": {
+      "index": "0x50c",
+      "byte_offset": "0x1430"
+    },
+    "mmVM_CONTEXT0_CNTL": {
+      "index": "0x504",
+      "byte_offset": "0x1410"
+    },
+    "mmHDP_REG_COHERENCY_FLUSH_CNTL": {
+      "index": "0x1528",
+      "byte_offset": "0x54a0"
+    },
+    "mmHDP_MISC_CNTL": {
+      "index": "0xbd3",
+      "byte_offset": "0x2f4c"
+    },
+    "mmHDP_HOST_PATH_CNTL": {
+      "index": "0xb00",
+      "byte_offset": "0x2c00"
+    },
+    "mmCONFIG_MEMSIZE": {
+      "index": "0x150a",
+      "byte_offset": "0x5428"
+    },
+    "mmMC_ARB_RAMCFG": {
+      "index": "0x9d8",
+      "byte_offset": "0x2760"
+    },
+    "mmMC_SHARED_CHMAP": {
+      "index": "0x801",
+      "byte_offset": "0x2004"
+    },
+    "mmMC_SHARED_BLACKOUT_CNTL": {
+      "index": "0x82b",
+      "byte_offset": "0x20ac"
+    },
+    "mmGRBM_STATUS": {
+      "index": "0x2004",
+      "byte_offset": "0x8010"
+    },
+    "mmGRBM_STATUS2": {
+      "index": "0x2002",
+      "byte_offset": "0x8008"
+    },
+    "mmGRBM_SOFT_RESET": {
+      "index": "0x2008",
+      "byte_offset": "0x8020"
+    },
+    "mmGRBM_GFX_INDEX": {
+      "index": "0xc200",
+      "byte_offset": "0x30800"
+    },
+    "mmSRBM_STATUS": {
+      "index": "0x394",
+      "byte_offset": "0xe50"
+    },
+    "mmSRBM_SOFT_RESET": {
+      "index": "0x398",
+      "byte_offset": "0xe60"
+    },
+    "mmSMC_IND_INDEX_11": {
+      "index": "0x1ac",
+      "byte_offset": "0x6b0"
+    },
+    "mmSMC_IND_DATA_11": {
+      "index": "0x1ad",
+      "byte_offset": "0x6b4"
+    },
+    "mmSMC_IND_ACCESS_CNTL": {
+      "index": "0x92",
+      "byte_offset": "0x248"
+    },
+    "mmSMC_MESSAGE_0": {
+      "index": "0x94",
+      "byte_offset": "0x250"
+    },
+    "mmSMC_RESP_0": {
+      "index": "0x95",
+      "byte_offset": "0x254"
+    },
+    "mmSMC_MSG_ARG_0": {
+      "index": "0xa4",
+      "byte_offset": "0x290"
+    },
+    "mmCP_ME_CNTL": {
+      "index": "0x21b6",
+      "byte_offset": "0x86d8"
+    },
+    "mmCP_RB0_CNTL": {
+      "index": "0x3041",
+      "byte_offset": "0xc104"
+    },
+    "mmCP_RB0_BASE": {
+      "index": "0x3040",
+      "byte_offset": "0xc100"
+    },
+    "mmCP_RB0_BASE_HI": {
+      "index": "0x30b1",
+      "byte_offset": "0xc2c4"
+    },
+    "mmCP_RB0_RPTR_ADDR": {
+      "index": "0x3043",
+      "byte_offset": "0xc10c"
+    },
+    "mmCP_RB0_RPTR_ADDR_HI": {
+      "index": "0x3044",
+      "byte_offset": "0xc110"
+    },
+    "mmCP_RB0_WPTR": {
+      "index": "0x3045",
+      "byte_offset": "0xc114"
+    },
+    "mmCP_RB_WPTR_DELAY": {
+      "index": "0x21c1",
+      "byte_offset": "0x8704"
+    },
+    "mmCP_RB_VMID": {
+      "index": "0x3051",
+      "byte_offset": "0xc144"
+    },
+    "mmCP_MEC_CNTL": {
+      "index": "0x208d",
+      "byte_offset": "0x8234"
+    },
+    "mmCP_MEC_DOORBELL_RANGE_LOWER": {
+      "index": "0x305c",
+      "byte_offset": "0xc170"
+    },
+    "mmCP_MEC_DOORBELL_RANGE_UPPER": {
+      "index": "0x305d",
+      "byte_offset": "0xc174"
+    },
+    "mmCP_HQD_ACTIVE": {
+      "index": "0x3247",
+      "byte_offset": "0xc91c"
+    },
+    "mmCP_HQD_DEQUEUE_REQUEST": {
+      "index": "0x325d",
+      "byte_offset": "0xc974"
+    },
+    "mmCP_HQD_PQ_RPTR": {
+      "index": "0x324f",
+      "byte_offset": "0xc93c"
+    },
+    "mmCP_HQD_PQ_WPTR": {
+      "index": "0x3255",
+      "byte_offset": "0xc954"
+    },
+    "mmRLC_CNTL": {
+      "index": "0xec00",
+      "byte_offset": "0x3b000"
+    },
+    "mmRLC_CP_SCHEDULERS": {
+      "index": "0xecaa",
+      "byte_offset": "0x3b2a8"
+    },
+    "mmGB_ADDR_CONFIG": {
+      "index": "0x263e",
+      "byte_offset": "0x98f8"
+    },
+    "mmHDP_ADDR_CONFIG": {
+      "index": "0xbd2",
+      "byte_offset": "0x2f48"
+    },
+    "mmSH_STATIC_MEM_CONFIG": {
+      "index": "0x2581",
+      "byte_offset": "0x9604"
+    },
+    "mmSH_MEM_CONFIG": {
+      "index": "0x230d",
+      "byte_offset": "0x8c34"
+    },
+    "mmSH_MEM_BASES": {
+      "index": "0x230a",
+      "byte_offset": "0x8c28"
+    },
+    "mmSH_MEM_APE1_BASE": {
+      "index": "0x230b",
+      "byte_offset": "0x8c2c"
+    },
+    "mmSH_MEM_APE1_LIMIT": {
+      "index": "0x230c",
+      "byte_offset": "0x8c30"
+    },
+    "mmPA_SC_FIFO_SIZE": {
+      "index": "0x22f3",
+      "byte_offset": "0x8bcc"
+    },
+    "mmSPI_ARB_PRIORITY": {
+      "index": "0x31c0",
+      "byte_offset": "0xc700"
+    }
+  },
+  "smc_indirect_registers": {
+    "ixSMC_SYSCON_RESET_CNTL": "0x80000000",
+    "ixSMC_SYSCON_CLOCK_CNTL_0": "0x80000004",
+    "ixSMU_STATUS": "0xe0003088",
+    "ixFIRMWARE_FLAGS": "0x3f000",
+    "ixRCU_UC_EVENTS": "0xc0000004",
+    "ixSMC_PC_C": "0x80000370",
+    "ixSMU_FIRMWARE": "0xe00030a4",
+    "ixCG_ACLK_CNTL": "0xc05000dc"
+  },
+  "golden_register_sequences": {
+    "gmc_v8_0_polaris10": [
+      {
+        "sequence": 0,
+        "register_index": "0x9e1",
+        "register_byte_offset": "0x2784",
+        "mask": "0x3",
+        "value": "0x0",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 1,
+        "register_index": "0x52c",
+        "register_byte_offset": "0x14b0",
+        "mask": "0xfffffff",
+        "value": "0xfffffff",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 2,
+        "register_index": "0x52d",
+        "register_byte_offset": "0x14b4",
+        "mask": "0xfffffff",
+        "value": "0xfffffff",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 3,
+        "register_index": "0x52e",
+        "register_byte_offset": "0x14b8",
+        "mask": "0xfffffff",
+        "value": "0xfffffff",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 4,
+        "register_index": "0x52f",
+        "register_byte_offset": "0x14bc",
+        "mask": "0xfffffff",
+        "value": "0xfffffff",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      }
+    ],
+    "gfx_v8_0_polaris10_specific": [
+      {
+        "sequence": 0,
+        "register_index": "0xcd4",
+        "register_byte_offset": "0x3350",
+        "mask": "0xc0fc0",
+        "value": "0xc0200",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 1,
+        "register_index": "0x2684",
+        "register_byte_offset": "0x9a10",
+        "mask": "0x1f3cf",
+        "value": "0x7208",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 2,
+        "register_index": "0x2686",
+        "register_byte_offset": "0x9a18",
+        "mask": "0xf000000",
+        "value": "0xf000000",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 3,
+        "register_index": "0x2683",
+        "register_byte_offset": "0x9a0c",
+        "mask": "0x1ff",
+        "value": "0x40",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 4,
+        "register_index": "0x260d",
+        "register_byte_offset": "0x9834",
+        "mask": "0xf00fffff",
+        "value": "0x400",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 5,
+        "register_index": "0x22fc",
+        "register_byte_offset": "0x8bf0",
+        "mask": "0xffffffff",
+        "value": "0x20000001",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 6,
+        "register_index": "0xc281",
+        "register_byte_offset": "0x30a04",
+        "mask": "0xff0f",
+        "value": "0x0",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 7,
+        "register_index": "0xa0d4",
+        "register_byte_offset": "0x28350",
+        "mask": "0x3f3fffff",
+        "value": "0x16000012",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 8,
+        "register_index": "0xa0d5",
+        "register_byte_offset": "0x28354",
+        "mask": "0x3f",
+        "value": "0x2a",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 9,
+        "register_index": "0xec49",
+        "register_byte_offset": "0x3b124",
+        "mask": "0x3",
+        "value": "0x1003c",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 10,
+        "register_index": "0xec9d",
+        "register_byte_offset": "0x3b274",
+        "mask": "0xffffffff",
+        "value": "0x1003c",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 11,
+        "register_index": "0x2300",
+        "register_byte_offset": "0x8c00",
+        "mask": "0x7f80000",
+        "value": "0x7180000",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 12,
+        "register_index": "0x2542",
+        "register_byte_offset": "0x9508",
+        "mask": "0xf000f",
+        "value": "0xb0000",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 13,
+        "register_index": "0x2b80",
+        "register_byte_offset": "0xae00",
+        "mask": "0x100000",
+        "value": "0xf31fff7f",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 14,
+        "register_index": "0x2b05",
+        "register_byte_offset": "0xac14",
+        "mask": "0x3ff",
+        "value": "0xf7",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 15,
+        "register_index": "0x2b04",
+        "register_byte_offset": "0xac10",
+        "mask": "0xffffffff",
+        "value": "0x0",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 16,
+        "register_index": "0x2232",
+        "register_byte_offset": "0x88c8",
+        "mask": "0x4",
+        "value": "0x4",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      }
+    ],
+    "gfx_v8_0_polaris10_common": [
+      {
+        "sequence": 0,
+        "register_index": "0xc200",
+        "register_byte_offset": "0x30800",
+        "mask": "0xffffffff",
+        "value": "0xe0000000",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 1,
+        "register_index": "0xa0d4",
+        "register_byte_offset": "0x28350",
+        "mask": "0xffffffff",
+        "value": "0x16000012",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 2,
+        "register_index": "0xa0d5",
+        "register_byte_offset": "0x28354",
+        "mask": "0xffffffff",
+        "value": "0x2a",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 3,
+        "register_index": "0x263e",
+        "register_byte_offset": "0x98f8",
+        "mask": "0xffffffff",
+        "value": "0x22011003",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 4,
+        "register_index": "0x31dc",
+        "register_byte_offset": "0xc770",
+        "mask": "0xffffffff",
+        "value": "0x800",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 5,
+        "register_index": "0x31dd",
+        "register_byte_offset": "0xc774",
+        "mask": "0xffffffff",
+        "value": "0x800",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 6,
+        "register_index": "0x31e6",
+        "register_byte_offset": "0xc798",
+        "mask": "0xffffffff",
+        "value": "0xff7fbf",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 7,
+        "register_index": "0x31e7",
+        "register_byte_offset": "0xc79c",
+        "mask": "0xffffffff",
+        "value": "0xff7faf",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      }
+    ],
+    "sdma_v3_0_polaris10": [
+      {
+        "sequence": 0,
+        "register_index": "0x3405",
+        "register_byte_offset": "0xd014",
+        "mask": "0xfc910007",
+        "value": "0x810007",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 1,
+        "register_index": "0x3403",
+        "register_byte_offset": "0xd00c",
+        "mask": "0xff000fff",
+        "value": "0x0",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 2,
+        "register_index": "0x348a",
+        "register_byte_offset": "0xd228",
+        "mask": "0x800f0111",
+        "value": "0x100",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 3,
+        "register_index": "0x350a",
+        "register_byte_offset": "0xd428",
+        "mask": "0x800f0111",
+        "value": "0x100",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 4,
+        "register_index": "0x358a",
+        "register_byte_offset": "0xd628",
+        "mask": "0x800f0111",
+        "value": "0x100",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 5,
+        "register_index": "0x3605",
+        "register_byte_offset": "0xd814",
+        "mask": "0xfc910007",
+        "value": "0x810007",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 6,
+        "register_index": "0x3603",
+        "register_byte_offset": "0xd80c",
+        "mask": "0xff000fff",
+        "value": "0x0",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 7,
+        "register_index": "0x368a",
+        "register_byte_offset": "0xda28",
+        "mask": "0x800f0111",
+        "value": "0x100",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 8,
+        "register_index": "0x370a",
+        "register_byte_offset": "0xdc28",
+        "mask": "0x800f0111",
+        "value": "0x100",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      },
+      {
+        "sequence": 9,
+        "register_index": "0x378a",
+        "register_byte_offset": "0xde28",
+        "mask": "0x800f0111",
+        "value": "0x100",
+        "operation": "write golden register triple: if mask == 0xffffffff write value; otherwise VI-generation semantics are r = (r & ~mask) | value"
+      }
+    ]
+  },
+  "firmware_contract": {
+    "manifest": "amd-bridge/firmware/manifest.json",
+    "required_logical_images": [
+      "polaris10_mc.bin",
+      "polaris10_smc.bin",
+      "polaris10_rlc.bin",
+      "polaris10_ce.bin or polaris10_ce_2.bin",
+      "polaris10_pfp.bin or polaris10_pfp_2.bin",
+      "polaris10_me.bin or polaris10_me_2.bin",
+      "polaris10_mec.bin or polaris10_mec_2.bin",
+      "polaris10_mec2.bin or polaris10_mec2_2.bin",
+      "polaris10_sdma.bin",
+      "polaris10_sdma1.bin"
+    ],
+    "preferred_cp_suffix": "_2 when present, with runtime fallback to non-_2 exactly like Linux",
+    "smc_load_address": "SMC SRAM byte address 0x20000 for image payload; jump-on-start bytes at SMC SRAM byte address 0",
+    "linux_smc_ram_size_limit": "SMU7_SMC_SIZE",
+    "cp_and_sdma_loaded_by": "SMU PPSMC_MSG_LoadUcodes after SMU boot, not direct CP register streaming on this generation"
+  },
+  "real_mmio_trace": {
+    "status": "not_captured",
+    "reason": "No Linux boot environment for this exact Thunderbolt eGPU/card combination is currently available in this workspace.",
+    "optional_capture_design": [
+      "boot Linux once with amdgpu debug logging enabled",
+      "capture register write sequences with a targeted MMIO tracer or eBPF/kprobe instrumentation",
+      "normalize writes into phase/register/mask/value records",
+      "compare against this model rather than treating the trace as a blind replay script"
+    ],
+    "blocking": false,
+    "notes": "Static source plus card-specific ATOM evidence is enough for the next DMA and controlled-reset tasks; a trace becomes most valuable if MC/SMU behavior diverges."
+  },
+  "known_risks": [
+    "Thunderbolt tunneling plus DART/IOMMU behavior is not represented in Linux; DriverKit DMA evidence is mandatory before GPU trust.",
+    "Linux assumes complex object lifetime and memory manager behavior; the model separates these into explicit allocations.",
+    "ATOM bytecode execution is still unimplemented. The current data tables are sufficient for initial compute bring-up but may not cover every board-specific power GPIO/i2c behavior.",
+    "Display, UVD, VCE and fan/thermal policy are intentionally out of scope for first compute proof, but thermal safety must not be ignored in long stress tests.",
+    "Some Linux wait loops use timeouts and platform delay behavior; exact timeout values must be implemented rather than infinite polling."
+  ]
+}

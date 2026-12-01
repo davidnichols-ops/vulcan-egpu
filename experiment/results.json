@@ -1,0 +1,231 @@
+{
+  "timestamp": "2026-11-30T20:38:38Z",
+  "host": {
+    "cpu": "Apple M4",
+    "cores": 10,
+    "ram_gb": 16,
+    "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O"
+  },
+  "gpu": {
+    "model": "AMD Radeon RX 470 8GB (Polaris 10 / gfx803)",
+    "pci_id": "1002:67df",
+    "vram_gb": 8,
+    "bus": "Thunderbolt 3 eGPU",
+    "vbios": "113-47185MSF1-W91"
+  },
+  "prompt": {
+    "text": "Explain in three clear sentences why memory bandwidth matters more than raw compute for autoregressive LLM token generation.",
+    "tokens": 35
+  },
+  "clock_sweep": [
+    {
+      "label": "Boot Clocks (300/300)",
+      "sclk_mhz": 300,
+      "mclk_mhz": 300,
+      "theoretical_gddr5_gb_s": 38.4,
+      "gddr5_stream": {
+        "avg_ms": 7.938,
+        "avg_gb_s": 33.8,
+        "peak_gb_s": 33.9
+      },
+      "stories15m": {
+        "tokens": 200,
+        "seconds": 0.59,
+        "tok_s": 341.39,
+        "total_ms": 2.93,
+        "submit_ms": 0.02,
+        "gpu_ms": 2.87,
+        "cpu_ms": 0.04,
+        "upload_mb_s": 1919.6
+      },
+      "qwen3_4b": {
+        "tokens": 83,
+        "seconds": 10.88,
+        "tok_s": 7.63,
+        "eff_gb_s": 19.1,
+        "total_ms": 131.04,
+        "submit_ms": 0.074,
+        "gpu_ms": 130.79,
+        "cpu_ms": 0.18,
+        "thunderbolt_overhead_pct": 0.056,
+        "upload_s": 1.97,
+        "upload_mb_s": 1269.5
+      },
+      "health": {
+        "grbm_status": "0x00003028",
+        "vm_fault": "0x00000000",
+        "temp_c": 37
+      }
+    },
+    {
+      "label": "Mid Clocks (751/1126)",
+      "sclk_mhz": 751,
+      "mclk_mhz": 1126,
+      "theoretical_gddr5_gb_s": 144.1,
+      "gddr5_stream": {
+        "avg_ms": 2.29,
+        "avg_gb_s": 117.2,
+        "peak_gb_s": 119.3
+      },
+      "stories15m": {
+        "tokens": 200,
+        "seconds": 0.2,
+        "tok_s": 1023.65,
+        "total_ms": 0.98,
+        "submit_ms": 0.02,
+        "gpu_ms": 0.92,
+        "cpu_ms": 0.04,
+        "upload_mb_s": 1837.2
+      },
+      "qwen3_4b": {
+        "tokens": 83,
+        "seconds": 3.57,
+        "tok_s": 23.25,
+        "eff_gb_s": 58.3,
+        "total_ms": 43.01,
+        "submit_ms": 0.067,
+        "gpu_ms": 42.76,
+        "cpu_ms": 0.18,
+        "thunderbolt_overhead_pct": 0.156,
+        "upload_s": 1.95,
+        "upload_mb_s": 1283.6
+      },
+      "health": {
+        "grbm_status": "0x00003028",
+        "vm_fault": "0x00000000",
+        "temp_c": 37
+      }
+    },
+    {
+      "label": "High Clocks (1019/1500)",
+      "sclk_mhz": 1019,
+      "mclk_mhz": 1500,
+      "theoretical_gddr5_gb_s": 192.0,
+      "gddr5_stream": {
+        "avg_ms": 1.8,
+        "avg_gb_s": 149.1,
+        "peak_gb_s": 154.5
+      },
+      "stories15m": {
+        "tokens": 200,
+        "seconds": 0.15,
+        "tok_s": 1337.18,
+        "total_ms": 0.75,
+        "submit_ms": 0.02,
+        "gpu_ms": 0.69,
+        "cpu_ms": 0.04,
+        "upload_mb_s": 1914.0
+      },
+      "qwen3_4b": {
+        "tokens": 83,
+        "seconds": 2.71,
+        "tok_s": 30.64,
+        "eff_gb_s": 76.8,
+        "total_ms": 32.64,
+        "submit_ms": 0.065,
+        "gpu_ms": 32.4,
+        "cpu_ms": 0.18,
+        "thunderbolt_overhead_pct": 0.199,
+        "upload_s": 1.96,
+        "upload_mb_s": 1282.1
+      },
+      "health": {
+        "grbm_status": "0x00003028",
+        "vm_fault": "0x00000000",
+        "temp_c": 37
+      }
+    },
+    {
+      "label": "Factory Rated (1126/1750)",
+      "sclk_mhz": 1126,
+      "mclk_mhz": 1750,
+      "theoretical_gddr5_gb_s": 224.0,
+      "gddr5_stream": {
+        "avg_ms": 1.645,
+        "avg_gb_s": 163.2,
+        "peak_gb_s": 168.9
+      },
+      "stories15m": {
+        "tokens": 200,
+        "seconds": 0.14,
+        "tok_s": 1445.54,
+        "total_ms": 0.69,
+        "submit_ms": 0.02,
+        "gpu_ms": 0.64,
+        "cpu_ms": 0.04,
+        "upload_mb_s": 1908.0
+      },
+      "qwen3_4b": {
+        "tokens": 83,
+        "seconds": 2.49,
+        "tok_s": 33.32,
+        "eff_gb_s": 83.5,
+        "total_ms": 30.01,
+        "submit_ms": 0.062,
+        "gpu_ms": 29.77,
+        "cpu_ms": 0.18,
+        "thunderbolt_overhead_pct": 0.207,
+        "upload_s": 1.96,
+        "upload_mb_s": 1278.3
+      },
+      "health": {
+        "grbm_status": "0x00003028",
+        "vm_fault": "0x00000000",
+        "temp_c": 37
+      }
+    }
+  ],
+  "m4_cpu_comparison": {
+    "m4_cpu_1t": {
+      "threads": 1,
+      "tokens": 13,
+      "seconds": 11.68,
+      "tok_s": 1.11
+    },
+    "m4_cpu_8t": {
+      "threads": 8,
+      "tokens": 33,
+      "seconds": 7.68,
+      "tok_s": 4.3
+    }
+  },
+  "qwen3_4b_sample_answer": "Memory bandwidth matters more than raw compute for autoregressive LLM token generation because the model needs to rapidly access and update large, constantly evolving context windows. High memory bandwidth ensures that the model can efficiently retrieve and process this context, which is critical for maintaining coherence and accuracy in generated text. Without sufficient bandwidth, the model would be limited by data transfer speeds, leading to slower inference and potential performance bottlenecks.",
+  "ablation_ladder_stories15m": [
+    {
+      "stage": "0. Baseline (BAR0 ring, scalar GEMV, 300/300 MHz)",
+      "tok_s": 10.17,
+      "ms_per_tok": 98.31,
+      "submit_ms": 74.89
+    },
+    {
+      "stage": "1. Zero-Copy Host RAM CP_RB0 Ring (PTE=0x77)",
+      "tok_s": 40.88,
+      "ms_per_tok": 24.46,
+      "submit_ms": 1.3
+    },
+    {
+      "stage": "2. Coalesced dwordx4 + Hardware DPP GEMV",
+      "tok_s": 205.82,
+      "ms_per_tok": 4.86,
+      "submit_ms": 1.67
+    },
+    {
+      "stage": "3. Batched QKV/FFN + 1x Static SH Reg Init",
+      "tok_s": 248.97,
+      "ms_per_tok": 4.02,
+      "submit_ms": 1.15
+    },
+    {
+      "stage": "4. Full-GPU 1-Doorbell Pipeline + Fused ADD_RMSNORM",
+      "tok_s": 512.3,
+      "ms_per_tok": 1.95,
+      "submit_ms": 0.02
+    },
+    {
+      "stage": "5. Factory Clocks Unlocked (1126 MHz SCLK / 1750 MHz MCLK)",
+      "tok_s": 1445.54,
+      "ms_per_tok": 0.69,
+      "submit_ms": 0.02
+    }
+  ]
+}

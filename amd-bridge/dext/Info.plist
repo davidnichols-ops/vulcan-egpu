@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>$(DEVELOPMENT_LANGUAGE)</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>$(PRODUCT_NAME)</string>
+    <key>CFBundlePackageType</key>
+    <string>DEXT</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>DriverKit</string>
+    </array>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>DTPlatformName</key>
+    <string>driverkit</string>
+    <key>IOKitPersonalities</key>
+    <dict>
+        <key>AMDRX580</key>
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+            <key>CFBundleIdentifierKernel</key>
+            <string>com.apple.kpi.iokit</string>
+            <key>IOClass</key>
+            <string>IOUserService</string>
+            <key>IOPCIMatch</key>
+            <string>0x67df1002</string>
+            <key>IOPCITunnelCompatible</key>
+            <true/>
+            <key>IOProviderClass</key>
+            <string>IOPCIDevice</string>
+            <key>IOUserClass</key>
+            <string>AMDRX580Driver</string>
+            <key>UserClientProperties</key>
+            <dict>
+                <key>IOClass</key>
+                <string>IOUserUserClient</string>
+                <key>IOProviderClass</key>
+                <string>AMDRX580Driver</string>
+                <key>IOUserClass</key>
+                <string>AMDRX580UserClient</string>
+            </dict>
+            <key>IOUserServerName</key>
+            <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+        </dict>
+    </dict>
+    <key>OSBundleUsageBehavior</key>
+    <string>Interactive</string>
+    <key>OSBundleUsageDescription</key>
+    <string>VULCAN needs to inspect and control the attached AMD GPU.</string>
+    <key>OSMinimumDriverKitVersion</key>
+    <string>21.0</string>
+</dict>
+</plist>

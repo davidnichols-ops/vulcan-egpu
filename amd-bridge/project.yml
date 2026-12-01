@@ -1,0 +1,61 @@
+name: VulcanAMDBridge
+options:
+  bundleIdPrefix: com.davidnicholsops.vulcan
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+targets:
+  VulcanAMDBridge:
+    type: application
+    platform: macOS
+    deploymentTarget: "12.0"
+    sources:
+      - path: host/main.swift
+        buildPhase: sources
+      - path: host/BuildConfig.swift
+        buildPhase: sources
+    dependencies:
+      - target: AMDRX580
+        embed: true
+    settings:
+      base:
+        PRODUCT_NAME: VulcanAMDBridge
+        PRODUCT_BUNDLE_IDENTIFIER: com.davidnicholsops.vulcan.amdbhost
+        INFOPLIST_FILE: host/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: host/VulcanAMDBridge.entitlements.plist
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: Apple Development
+        DEVELOPMENT_TEAM: ""
+        ENABLE_HARDENED_RUNTIME: NO
+        SWIFT_VERSION: "6.0"
+
+  AMDRX580:
+    type: driver-extension
+    platform: macOS
+    sources:
+      - path: dext/AMDRX580Driver.cpp
+        buildPhase: sources
+      - path: dext/AMDRX580Driver.iig
+        buildPhase: sources
+      - path: dext/AMDRX580UserClient.iig
+        buildPhase: sources
+    dependencies:
+      - framework: PCIDriverKit.framework
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: com.davidnicholsops.vulcan.amdrx580
+        PRODUCT_BUNDLE_IDENTIFIER: com.davidnicholsops.vulcan.amdrx580
+        INFOPLIST_FILE: dext/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: dext/AMDRX580.entitlements.plist
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: Apple Development
+        DEVELOPMENT_TEAM: ""
+        SDKROOT: driverkit
+        SUPPORTED_PLATFORMS: driverkit
+        ARCHS: arm64e
+        DRIVERKIT_DEPLOYMENT_TARGET: "21.0"
+        CLANG_CXX_LANGUAGE_STANDARD: gnu++20
+        SKIP_INSTALL: YES
